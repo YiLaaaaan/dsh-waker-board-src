@@ -205,3 +205,11 @@
 | 日期 | 变更 |
 |---|---|
 | 2026-12-10 | 首次物化定稿：六态枚举、v1 全字段保留清单、v2 新增字段、红线数值、无记录语义（P1-1：latest:null）、尺寸边界统一（P3-2）。以二轮整改后代码为准。 |
+
+## 8.1 waiting_human 语义定稿（G2 探针实验 2026-12-10，B 机）
+
+- 判定信号：`session.runtimeState === 'requires_action'`（toolGuard 审批待处理时出现）。
+- `waiting_input` 仅表示会话空闲（所有正常结束会话的终态），**绝不可**映射为 waiting_human。
+- `permission approval list` 只作备用信号（表格解析时序不稳）。
+- **消费方注意**：被拒绝的 run 终态 `run.status=success` 且无产物无摘要——CLI 无"被拒绝"独立状态。看板对 done+artifacts 空+summary 空 显示"完成（无产物）"（灰色），不显示绿色"已完成"。
+- 审批请求 TTL 5 分钟，超时行为未验证。
