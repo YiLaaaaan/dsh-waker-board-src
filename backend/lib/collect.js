@@ -42,10 +42,19 @@ function isoOrNull(v) {
  */
 function parseApprovals(text) {
   const map = new Map();
+  const UUID_SRC = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
   const lines = String(text || '').split('\n').slice(1).filter((l) => l.trim() && !l.startsWith('-'));
   for (const line of lines) {
     const cols = line.trim().split(/\s{2,}/);
-    if (cols.length >= 3) map.set(cols[2], isoOrNull(cols[4]));
+    if (cols.length < 3) continue;
+    // 列序 REQUEST_ID/WAKER_ID/SESSION_ID/…；列宽错位时第 3 列可能不是 UUID，
+    // 退而取行内最后一个 UUID（TOOL/时间列非 UUID，最后一个即 SESSION_ID）。
+    let sid = cols[2];
+    if (!new RegExp('^' + UUID_SRC + '$', 'i').test(sid)) {
+      const all = line.match(new RegExp(UUID_SRC, 'gi')) || [];
+      sid = all.length ? all[all.length - 1] : null;
+    }
+    if (sid) map.set(sid, cols.length >= 5 ? isoOrNull(cols[4]) : null);
   }
   return map;
 }
@@ -54,11 +63,12 @@ function parseApprovals(text) {
  * 原始 run.status → 六态，并给出 waiting_since 原始值。
  * 未知原始值归入非终态 queued，原文保留在 run_status_raw。
  *
- * 等人工判定（G2 定稿）：
- *   主信号：session.runtimeState === 'requires_action' → waiting_human；
- *   备用信号：approval 列表出现该 session —— 仅当 runtimeState 不可用（会话未取到/字段缺失）时启用；
- *   显式 runtimeState（含 waiting_input / stopped 等）下不启用备用信号，
- *   避免审批表残留把"会话已空闲"误报为 waiting_human。
+ * 等人工判定（G2 §9 更正版，B 机影子验证报告 §4，2026-12-10 23:35）：
+ *   唯一可信信号 = 待审批表存在该 session 的记录。
+ *   runtimeState=requires_action 不是审批专用——B 机实测 54 次工具全放行、
+ *   审批表为空的会话也会出现 requires_action（当晚 23:01/23:03 两轮假黄卡即源于此）；
+ *   该值只原样透出到 session_runtime_state 供人参考，不参与判定。
+ *   waiting_input 仅是会话空闲，同样不参与判定。
  *
  * @returns {{state: string, waitingSince: string|null}}
  */
@@ -71,16 +81,12 @@ function mapRunState(run, session, pending) {
   else if (s === 'failed' || s === 'error' || s === 'timeout' || s === 'cancelled' || s === 'canceled') st = 'failed';
   else st = 'queued';
 
-  const runtime = session && typeof session.runtimeState === 'string' ? session.runtimeState : null;
   const sid = run && run.sessionId ? run.sessionId : null;
   let waitingSince = null;
-  if (runtime === 'requires_action') {
+  if (sid && pending && pending.has(sid)) {
     st = 'waiting_human';
     // waiting_since：审批 CREATED_AT 优先（map 值可能为 null），回落会话 lastActiveAt；
     // 仍取不到时由 collectLatest 用首见时刻兜底（validate 要求 waiting_human 时非空）。
-    waitingSince = (sid && pending && pending.get(sid)) || isoOrNull(session && session.lastActiveAt) || null;
-  } else if (!runtime && sid && pending && pending.has(sid)) {
-    st = 'waiting_human';
     waitingSince = pending.get(sid) || isoOrNull(session && session.lastActiveAt) || null;
   }
   return { state: st, waitingSince: waitingSince };

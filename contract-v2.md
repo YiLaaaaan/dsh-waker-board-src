@@ -206,10 +206,12 @@
 |---|---|
 | 2026-12-10 | 首次物化定稿：六态枚举、v1 全字段保留清单、v2 新增字段、红线数值、无记录语义（P1-1：latest:null）、尺寸边界统一（P3-2）。以二轮整改后代码为准。 |
 
-## 8.1 waiting_human 语义定稿（G2 探针实验 2026-12-10，B 机）
+## 8.1 waiting_human 语义定稿（G2 探针实验 + §9 更正，B 机，2026-12-10 23:35）
 
-- 判定信号：`session.runtimeState === 'requires_action'`（toolGuard 审批待处理时出现）。
-- `waiting_input` 仅表示会话空闲（所有正常结束会话的终态），**绝不可**映射为 waiting_human。
-- `permission approval list` 只作备用信号（表格解析时序不稳）。
-- **消费方注意**：被拒绝的 run 终态 `run.status=success` 且无产物无摘要——CLI 无"被拒绝"独立状态。看板对 done+artifacts 空+summary 空 显示"完成（无产物）"（灰色），不显示绿色"已完成"。
+- 唯一可信判定信号 = `permission approval list` 里**存在该会话的待审批记录**（waiting_human 仅由它触发）。
+- `runtimeState=requires_action` **不是**审批专用信号：B 机实测 54 次工具全放行、审批表为空的会话也会出现 requires_action（2026-12-10 晚两轮假黄卡即源于此）。现仅原样透出在 `session_runtime_state` 字段供人参考，**不参与判定**。
+- `waiting_input` 只是会话空闲（正常结束的终态），绝不可映射 waiting_human；validate 保留负护栏（waiting_human 行 session_runtime_state ≠ waiting_input）。
+- 审批表格解析按 UUID 定位会话列（列宽错位会漏报，B 机 v1 实测教训）。
+- **消费方注意**：被拒绝的 run 终态 `run.status=success` 且无产物无摘要——CLI 无"被拒绝"独立状态（拒绝记录见 approval 历史 decision=denied）。看板对 done+artifacts 空+summary 空 显示"完成（无产物）"（灰色），不显示绿色"已完成"。
 - 审批请求 TTL 5 分钟，超时行为未验证。
+- 修订记录：本节早期版本以 requires_action 为主信号，被 B 机 G2 报告 §9 推翻；repo collect.js/validate.js 已同步（本轮 commit）。

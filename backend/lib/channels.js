@@ -31,8 +31,8 @@ function resolveToken(ch) {
   if (fileEnv && process.env[fileEnv]) {
     try { return fs.readFileSync(String(process.env[fileEnv]).trim(), 'utf8').trim() || null; } catch { return null; }
   }
-  if (ch.token_file) {
-    try { return fs.readFileSync(String(ch.token_file), 'utf8').trim() || null; } catch { return null; }
+  if (ch.token_file || ch.tokenFile) {
+    try { return fs.readFileSync(String(ch.token_file || ch.tokenFile), 'utf8').trim() || null; } catch { return null; }
   }
   return null;
 }

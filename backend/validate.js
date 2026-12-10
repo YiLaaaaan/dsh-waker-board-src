@@ -4,8 +4,8 @@
  * status.json 契约 v2 自验脚本（B 机 DSH 验收用）。
  * 校验：v1 字段全部存在（latest 允许 null：无运行记录，v1 语义）、v2 字段齐全、
  *       六态枚举、长度上限、history ≤20、单文件 <64KB、全文件无凭据字面量。
- * 三轮同步（2026-12-10）：新增 waiting_human 语义护栏——
- *   state=waiting_human 时 session_runtime_state 只能是 requires_action 或 null（G2 定稿）。
+ * 三轮同步（2026-12-10）：waiting_human 语义护栏——
+ *   state=waiting_human 时 session_runtime_state 不得为 waiting_input（G2 §9 更正版）。
  * 用法：node validate.js [--file <status.json 路径>]
  * 退出码：0=通过；1=失败（逐条打印失败项）。
  */
@@ -96,10 +96,11 @@ function main() {
       chk('state=waiting_human 时 waiting_since 必填: ' + role,
         lt.state !== 'waiting_human' || isoOk(lt.waiting_since));
       chk('waiting_since 为 ISO8601 或 null: ' + role, lt.waiting_since === null || isoOk(lt.waiting_since));
-      // G2 定稿语义护栏：waiting_human 只能来自 runtimeState=requires_action（主信号），
-      // 或备用信号路径（会话未取到/字段缺失 → 此处为 null）。waiting_input 空闲态不得出现在 waiting_human 行。
-      chk('state=waiting_human 时 session_runtime_state ∈ requires_action|null: ' + role,
-        lt.state !== 'waiting_human' || lt.session_runtime_state === null || lt.session_runtime_state === 'requires_action');
+      // G2 §9 更正版护栏：waiting_human 唯一来源是待审批表，requires_action 非审批专用、
+      // 不再作为 waiting_human 的必要条件（验证器看不到审批表，无法正向断言）。
+      // 只保留负护栏：waiting_input=空闲，空闲会话不可能在等审批。
+      chk('state=waiting_human 时 session_runtime_state ≠ waiting_input: ' + role,
+        lt.state !== 'waiting_human' || lt.session_runtime_state !== 'waiting_input');
       chk('artifacts 为数组: ' + role, Array.isArray(lt.artifacts));
       const tr = lt.trace || {};
       for (const k of ['queued_ms', 'dispatch_ms', 'exec_ms', 'total_ms']) {
