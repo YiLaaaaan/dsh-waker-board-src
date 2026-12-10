@@ -1,0 +1,18 @@
+{
+  "registry": "E:\\dsh_space\\qoderwake\\wakers.json",
+  "channel": {
+    "type": "github",
+    "owner": "YiLaaaaan",
+    "repo": "waker-status",
+    "branch": "main",
+    "path": "status.json",
+    "tokenEnv": "GITHUB_TOKEN"
+  },
+  "options": {
+    "summary_enabled": false,
+    "include_file_changes": true,
+    "history_limit": 20,
+    "trace_cache_limit": 50,
+    "max_file_bytes": 65536
+  }
+}

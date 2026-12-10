@@ -1,0 +1,68 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * 常驻外壳 v2：单实例文件锁 + 循环调用 exporter.js + 失败指数退避（60s→240s 封顶）。
+ * 每轮日志开头固定写 `started pid=<pid>`，便于看门狗与人工排查对齐轮次。
+ *
+ * 执行者：B 机 DSH（部署后由计划任务 DSH-WakerExporter 经 run-daemon.cmd 启动）。
+ * 启动：node exporter-daemon.js
+ * 停止：结束该 node 进程（锁文件随之回收）或禁用计划任务。
+ */
+const { spawnSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const { ROOT } = require('./lib/config');
+const { acquireLock } = require('./lib/state');
+
+const LOG = path.join(ROOT, 'exporter.log');
+const BASE_MS = 60 * 1000;
+const CAP_MS = 240 * 1000;
+
+function log(msg) {
+  try { fs.appendFileSync(LOG, '[' + new Date().toISOString() + '] [daemon] ' + msg + '\n', 'utf8'); } catch { /* ignore */ }
+}
+
+const lock = acquireLock();
+if (!lock.ok) {
+  log('已有实例运行，本进程退出 pid=' + process.pid + ' 原因=' + lock.reason);
+  console.log('已有实例运行：' + lock.reason);
+  process.exit(0);
+}
+process.on('exit', () => lock.release());
+process.on('SIGINT', () => { log('收到停止信号 pid=' + process.pid); process.exit(0); });
+process.on('uncaughtException', (e) => { log('未捕获异常: ' + (e && e.message ? e.message : e)); });
+
+let failures = 0;
+let rounds = 0;
+
+function nextWaitMs() {
+  if (failures === 0) return BASE_MS;
+  return Math.min(BASE_MS * Math.pow(2, failures - 1), CAP_MS);
+}
+
+log('启动 pid=' + process.pid + ' 间隔=' + BASE_MS / 1000 + 's 失败退避上限=' + CAP_MS / 1000 + 's');
+
+function tick() {
+  rounds++;
+  // 每轮日志开头固定 started pid（契约 §⑧）
+  log('started pid=' + process.pid + ' round=' + rounds + ' at=' + new Date().toISOString());
+  const t0 = Date.now();
+  const r = spawnSync(process.execPath, [path.join(__dirname, 'exporter.js'), '--once'], {
+    encoding: 'utf8',
+    timeout: 150 * 1000,
+    env: Object.assign({}, process.env, { WAKER_DAEMON_PID: String(process.pid) }),
+  });
+  const ms = Date.now() - t0;
+  if (r.status === 0) {
+    failures = 0;
+    log('round=' + rounds + ' ok ' + ms + 'ms');
+  } else {
+    failures++;
+    log('round=' + rounds + ' fail(' + failures + ') exit=' + r.status + ' ' + String(r.stderr || '').slice(0, 300));
+  }
+  const wait = nextWaitMs();
+  log('next in ' + Math.round(wait / 1000) + 's');
+  setTimeout(tick, wait);
+}
+
+tick();
