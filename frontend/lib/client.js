@@ -74,7 +74,8 @@ function elapsedMin(iso) {
   return Math.max(0, Math.round((Date.now() - t) / 60000));
 }
 
-// 兼容宿主 v1/v2 两种 waker 行形态（平铺字段或嵌套 latest）。
+// 读取 waker 行字段：v2 契约输出为平铺对象，直接取平铺键；
+// latest 回退仅为兼容宿主旧快照（v1 嵌套形状），不作为契约形状使用。
 function pick(w, key) {
   if (w[key] != null) return w[key];
   if (w.latest && w.latest[key] != null) return w.latest[key];
@@ -217,6 +218,7 @@ function WakerCard(w) {
 }
 
 // 首绑向导：config 缺失或 incomplete 时展示；第 ⑤ 步「完成并校验」存配置 + 跑一次取数校验。
+// 第 ③ 步展示宿主生成的写配置口令（X-Waker-Board-Token），提交 config 时随请求头携带。
 function Wizard(props) {
   var init = props.initial || {};
   var s1 = useState(1);
@@ -275,7 +277,11 @@ function Wizard(props) {
       form: form.form,
       pollMs: 30000
     };
-    fetch(API_BASE + 'config', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
+    fetch(API_BASE + 'config', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-waker-board-token': init.token || '' },
+      body: JSON.stringify(payload)
+    })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j.ok) throw new Error(j.error || '保存配置失败');
@@ -360,18 +366,29 @@ function Wizard(props) {
       ) : null
     );
   } else if (step === 3) {
+    var tokenBlock = h('div', { style: Object.assign({}, CARD, { marginTop: 10 }) },
+      h('div', { style: { fontSize: 13, fontWeight: 600 } }, '本机写配置口令（X-Waker-Board-Token）'),
+      init.token
+        ? h('code', { style: { display: 'block', marginTop: 4, fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all' } }, init.token)
+        : h('div', { style: { marginTop: 4, color: '#f87171', fontSize: 12 } }, '口令未生成：config.json 不可写或加载失败，请检查目录权限后重新打开面板。'),
+      h('div', { style: Object.assign({}, MUTED, { marginTop: 4 }) },
+        '由宿主生成并落盘到 config.json 的 token 字段。向 /api/waker-board/config 提交配置时需在请求头携带 X-Waker-Board-Token，缺失或不匹配返回 401；该口令仅用于本机接口防伪，不是代码托管凭据。'
+      )
+    );
     if (form.channel === 'local-file') {
       body = h('div', null,
         h('div', { style: { fontSize: 14, fontWeight: 600 } }, '③ status.json 本地路径'),
         field('status.json 绝对路径', textInput(form.filePath, function (v) { set('filePath', v); }, '/path/to/status.json', true),
-          'local-file 通道直接读本机文件，无需凭据。')
+          'local-file 通道直接读本机文件，无需凭据。'),
+        tokenBlock
       );
     } else {
       body = h('div', null,
         h('div', { style: { fontSize: 14, fontWeight: 600 } }, '③ 凭据文件路径'),
         field('凭据文件路径', textInput(form.tokenFile, function (v) { set('tokenFile', v); }, '/path/to/credential-file', true),
           '只保存路径、不保存凭据内容；运行期读取由配置注入。'),
-        h('div', { style: { marginTop: 6, color: '#eab308', fontSize: 12 } }, '注意：凭据不要写进任何产出文件、聊天记录或仓库。')
+        h('div', { style: { marginTop: 6, color: '#eab308', fontSize: 12 } }, '注意：凭据不要写进任何产出文件、聊天记录或仓库。'),
+        tokenBlock
       );
     }
   } else if (step === 4) {
@@ -496,7 +513,6 @@ function WakerBoardPanel() {
   else if (!snap) pill = { color: '#ef4444', text: '无数据' + (body.error ? ' · ' + body.error : '') };
   else if (online) pill = { color: '#22c55e', text: '导出器在线 · ' + exporter.age_s + 's 前心跳' };
   else pill = { color: '#6b7280', text: '导出器离线 · ' + (exporter && exporter.age_s != null ? exporter.age_s + 's 未心跳' : '无心跳记录') };
-
   return h('div', { style: { padding: 16, display: 'flex', flexDirection: 'column', gap: 8, maxWidth: 720 } },
     h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
       h('h2', { style: { margin: 0, fontSize: 16 } }, 'Waker 派单看板'),

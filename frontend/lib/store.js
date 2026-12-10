@@ -20,10 +20,13 @@ const ROLE_CN = { product: '产品顾问', frontend: '前端', backend: '后端'
 function isObj(v) { return Boolean(v) && typeof v === 'object' && !Array.isArray(v); }
 function num(v) { return typeof v === 'number' && Number.isFinite(v) ? v : null; }
 function str(v) { return typeof v === 'string' && v.length > 0 ? v : null; }
+
+// 截断语义与后端对齐：超长时截 max-1 个字符 + '…'，结果总长 ≤ max。
+// （旧实现 slice(0, max) + '…' 会产出 max+1 个字符，超后端上限 1 位。）
 function clip(s, max) {
   const t = str(s);
   if (!t) return null;
-  return t.length > max ? t.slice(0, max) + '…' : t;
+  return t.length > max ? t.slice(0, Math.max(0, max - 1)) + '…' : t;
 }
 
 // 只校验 v1 必需字段；schemaVersion/heartbeat_at/trace/history/account 等 v2 字段

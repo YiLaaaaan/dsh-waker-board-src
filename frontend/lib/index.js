@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join as joinPath } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { CHANNELS, isConfigComplete, pickSource } from './github-source.js';
 import { validate, decorate, decorateHistory, decorateAccount, joinDispatch } from './store.js';
 
@@ -10,9 +11,16 @@ import { validate, decorate, decorateHistory, decorateAccount, joinDispatch } fr
  *  - 经 /api/waker-board/{state,refresh} 供浏览器半边取用；
  *  - 经 /api/waker-board/{config,verify} 支撑首绑向导（配置写 ~/.dsh/waker-board/config.json，
  *    凭据只存路径不存内容，运行期由配置注入读取）。
+ *  - 写接口防护（二轮整改 P3-6）：POST /api/waker-board/config 要求请求头 X-Waker-Board-Token，
+ *    值取自 config.json 的 token 字段（首次 GET /api/waker-board/config 时生成并落盘，
+ *    向导第 ③ 步展示）；缺失或不匹配返回 401。GET /state 只读接口维持匿名。
  */
 
 const CONFIG_PATH = process.env.WAKER_BOARD_CONFIG || joinPath(homedir(), '.dsh', 'waker-board', 'config.json');
+
+// 写接口口令头（Node 侧 header 键统一小写）。48 位 hex，由 randomBytes(24) 生成。
+const TOKEN_HEADER = 'x-waker-board-token';
+const TOKEN_MIN_LEN = 32;
 
 export const name = 'waker-board';
 export const inject = ['webServer'];
@@ -33,6 +41,7 @@ function normalizeConfig(c) {
     outputDir: strOr(c.outputDir, null),
     form: strOr(c.form, null),
     log: strOr(c.log, null),
+    token: strOr(c.token, null), // 写接口口令（非凭据；只用于本机 API 防伪）
     pollMs: Math.max(10000, Number(c.pollMs) || 30000),
   };
 }
@@ -42,7 +51,30 @@ function loadConfig() {
   return normalizeConfig(c);
 }
 
+// 宽松读取 config.json 原文对象；不存在/损坏按空对象处理（写盘时整体重建）。
+function readConfigRaw() {
+  try {
+    const c = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+    return c && typeof c === 'object' && !Array.isArray(c) ? c : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+// 写接口口令：已有合法 token 直接返回；缺失则生成并合并落盘（幂等）。
+// 生成时机 = 首次 GET /api/waker-board/config（向导第 ③ 步打开时展示给用户）。
+function ensureWriteToken() {
+  const current = readConfigRaw();
+  if (typeof current.token === 'string' && current.token.length >= TOKEN_MIN_LEN) return current.token;
+  const token = randomBytes(24).toString('hex');
+  const next = Object.assign({}, current, { token: token });
+  mkdirSync(dirname(CONFIG_PATH), { recursive: true });
+  writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  return token;
+}
+
 // 回给同机面板的配置视图。tokenFile / filePath 是用户自己填写的路径（只存路径，不含凭据内容）。
+// token 是写接口口令（48 位 hex，非凭据），回显给向导第 ③ 步展示。
 function publicConfig(cfg) {
   if (!cfg) return null;
   return {
@@ -56,6 +88,7 @@ function publicConfig(cfg) {
     outputDir: cfg.outputDir,
     form: cfg.form,
     log: cfg.log,
+    token: cfg.token,
     pollMs: cfg.pollMs,
   };
 }
@@ -161,13 +194,20 @@ export function apply(ctx) {
       let current = null;
       let exists = false;
       try { current = loadConfig(); exists = true; } catch (e) { exists = !(e && e.code === 'ENOENT'); }
+      let token = null;
+      let tokenError = null;
+      try { token = ensureWriteToken(); } catch (e) { tokenError = String((e && e.message) || e); }
       const complete = Boolean(current) && isConfigComplete(current);
+      const view = current ? publicConfig(current) : {};
+      view.token = token;
       return {
         path: CONFIG_PATH,
         exists: exists,
         complete: complete,
         error: complete ? null : (state.config_error || '配置不完整'),
-        config: publicConfig(current),
+        token: token,
+        token_error: tokenError,
+        config: view,
       };
     }
 
@@ -193,13 +233,26 @@ export function apply(ctx) {
         },
       },
       {
-        // 首绑向导：GET 读配置状态（含 complete 判定与现有字段回显）。
+        // 首绑向导：GET 读配置状态（含 complete 判定、现有字段回显与写接口口令），
+        // POST 为写接口 —— 必须携带 X-Waker-Board-Token（值 = config.json 的 token 字段），
+        // 缺失或不匹配返回 401。
         kind: 'exact',
         auth: 'anonymous',
         path: '/api/waker-board/config',
         handler: (req, res) => {
           if (req.method === 'GET') return writeJson(res, 200, configView());
           if (req.method !== 'POST') return writeJson(res, 405, { ok: false, error: 'method-not-allowed' });
+          let expected = null;
+          try { expected = ensureWriteToken(); } catch (e) {
+            return writeJson(res, 500, { ok: false, error: 'token 生成失败: ' + ((e && e.message) || e) });
+          }
+          const gotToken = req.headers[TOKEN_HEADER];
+          if (!gotToken || gotToken !== expected) {
+            return writeJson(res, 401, {
+              ok: false,
+              error: 'unauthorized: 缺少或错误的 X-Waker-Board-Token 请求头（token 在配置文件的 token 字段；向导第 ③ 步可查看）',
+            });
+          }
           readBody(req).then((text) => {
             let body = null;
             try { body = JSON.parse(text || '{}'); } catch (err) { return writeJson(res, 400, { ok: false, error: 'bad-json' }); }
@@ -208,6 +261,7 @@ export function apply(ctx) {
               return writeJson(res, 400, { ok: false, error: 'channel 必须是 github | gitee | local-file' });
             }
             // 字段白名单 + 形状规整；只落路径字符串，不落任何凭据内容。
+            // token 原样保留（写接口口令，不随表单覆盖）。
             const next = {
               channel: body.channel,
               owner: typeof body.owner === 'string' ? body.owner.trim() : '',
@@ -218,6 +272,7 @@ export function apply(ctx) {
               filePath: typeof body.filePath === 'string' ? body.filePath.trim() : '',
               outputDir: typeof body.outputDir === 'string' ? body.outputDir.trim() : '',
               form: typeof body.form === 'string' ? body.form : null,
+              token: expected,
               pollMs: Number(body.pollMs) > 0 ? Math.max(10000, Number(body.pollMs)) : 30000,
             };
             try {
@@ -233,7 +288,7 @@ export function apply(ctx) {
         },
       },
       {
-        // 向导第 ⑤ 步「完成校验」：用当前已保存配置跑一次取数 + 契约校验。
+        // 向导第 ⑤ 步「完成校验」：用当前已保存配置跑一次取数 + 契约校验（只读，无持久副作用）。
         kind: 'exact',
         auth: 'anonymous',
         path: '/api/waker-board/verify',
