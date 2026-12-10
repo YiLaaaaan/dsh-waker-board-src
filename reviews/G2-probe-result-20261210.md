@@ -152,3 +152,28 @@ REQUEST_ID                              WAKER_ID      SESSION_ID                
 1. **"放行"路径**：本次只验证了拒绝。放行后命令是否真的执行、状态如何变化，未测。
 2. **超过 5 分钟不处理**会怎样：审批过期后 run 的终态未测。
 3. 其他规则（mv、服务重启、提权等）是否同样行为：只测了 RM 一条规则。
+
+---
+
+## 9. 更正（2026-12-10 23:10，实验后 20 分钟）
+
+本节推翻上文 §0-3 中"`requires_action` 是等人工正确信号"的**因果关系**，保留其作为现象的描述。
+
+**新证据**：23:01:51 与 23:03:18 两轮 status.json 快照，backend 行同样出现 `state=waiting_human / session_runtime_state=requires_action`。但同一时段 backend 会话（`ebac68f8`，backend-fix-2，22:59:56–23:08:09）的日志显示：
+
+- 工具请求 54 次（Glob / Read / Grep / Write / TaskUpdate）
+- `permission.resolved` 54 次，**全部 allowed=true、source=policy**
+- `permission approval list` 全程为空
+- 没有任何审批请求
+
+**结论修正**：
+
+1. `runtimeState=requires_action` **不是**"等人工审批"的专用信号；它在没有任何审批的情况下也会出现（很可能是"agent 正处在需要动作的等待窗口"，如等模型/等工具批次）。
+2. 唯一可信的"等人工"证据是 **`permission approval list` 里存在该会话的待审批记录**。
+3. 因此 B 机 v1 导出器已改为：
+   - `waiting_human` 置位条件 = 存在该会话的 approval 记录（表格改为按 UUID 解析，修正列宽导致的漏报）
+   - `requires_action` 降级为独立布尔字段 `requires_action`
+   - 新增 `approval_pending`、`approval_request_id` 两个字段
+4. **给 A 机**：contract §8.1 若已冻结"waiting_human = requires_action"，建议改为"waiting_human 仅由待审批记录触发；requires_action 单独字段透出"。
+
+生产实验本身（诱饵被拦、拒绝后 run=success、拒绝信号=denied）不受影响，仍然成立。
