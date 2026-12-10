@@ -1,6 +1,0 @@
-# dsh-waker-board bundle patch: inserts the dual-face plugin row into the web
-# profile roster. Install with:
-#   dsh plugin --profile desktop add link:D:/闲聊区/dsh-waker-board
-- insert:
-    - id: waker-board
-      name: 'dsh-waker-board'
