@@ -2,6 +2,7 @@
 
 > 执行者：**B 机 DSH**（逐项执行并回填“实测结果”列）｜产出：后端工程师｜2026-12-10
 > 所有命令在 `E:\dsh_space\waker-status\`（部署目录）下执行。本文档初始为模板，结果列由 B 机 DSH 填写。
+> 本轮整改（P1-1）：无运行记录的角色写 `latest: null`（v1 语义），**不再**写 `latest.state="never"`。
 
 ## 准备
 
@@ -10,6 +11,9 @@
 3. 通道二选一：
    - GitHub：沿用旧 `channel.json`（无需改）；
    - Gitee：`config.json` 配 `channel.type=gitee`、`branch=master`，环境变量 `GITEE_TOKEN` 已注入。
+4. 准备“无记录角色”样例（用例 2 必测）：注册表中至少保留 1 个从未派单/无运行记录的角色；
+   可先用 `qoderwake-cn automation runs --waker-id <waker_id> --page-size 5` 确认返回空。
+   若现有角色均有记录，请临时注册一个未派单角色验证，验证后移除注册项（不动其它配置）。
 
 ## 用例 1：语法检查（node --check）
 
@@ -31,11 +35,12 @@ node --check lib\channels.js
 |---|---|---|
 | 11 个 js 文件 node --check | 全部无输出、退出码 0 | 【待填】 |
 
-## 用例 2：跑一轮导出 + 契约校验
+## 用例 2：跑一轮导出 + 契约校验（含无记录角色样例）
 
 ```bat
 node exporter.js --once --no-push
 node validate.js
+node -e "const s=require('./status.json');for(const w of s.wakers)console.log(w.role, w.latest===null?'latest=null':'latest.state='+w.latest.state)"
 ```
 
 | 检查项 | 期望 | 实测结果 |
@@ -43,8 +48,11 @@ node validate.js
 | 本地生成 status.json | 生成成功，日志出现 `导出完成 … pid=` | 【待填】 |
 | validate.js | 输出 “✅ 契约 v2 校验通过” | 【待填】 |
 | status.json 大小 | <64KB（validate 会打印字节数） | 【待填】 |
-| v1 字段抽查 | 4 个 waker 的 latest 含全部 v1 字段 | 【待填】 |
-| 六态枚举 | state ∈ queued/running/waiting_human/done/failed/never | 【待填】 |
+| 有记录角色 v1 字段 | latest 为对象，含全部 v1 字段 | 【待填】 |
+| **无记录角色 latest** | 该角色 `latest===null`（不是对象，不含 `state="never"`） | 【待填】 |
+| **latest 两形态校验** | validate.js 对 `latest:null` 与对象两种形态均通过 | 【待填】 |
+| **v1 解析兼容** | 无记录角色不再输出 `state="never"`，v1 旧面板无契约错误横幅 | 【待填】 |
+| 六态枚举 | 有记录角色 state ∈ queued/running/waiting_human/done/failed；never 为内部推导态，无记录以 latest=null 表达 | 【待填】 |
 
 ## 用例 3：带通道推送一轮
 
@@ -97,6 +105,7 @@ powershell -ExecutionPolicy Bypass -File smoke-gitee.ps1
 |---|---|---|
 | 建仓 | 私有仓 waker-status-smoke 创建成功（或已存在） | 【待填】 |
 | PUT→GET 回读 | 每轮 PASS，15 轮左右 | 【待填】 |
+| 结果文件脱敏 | smoke-gitee-result.txt 中任何异常行均不含 access_token 明文（替换为 `<REDACTED>`） | 【待填】 |
 | 最终统计 | FAIL=0，脚本退出码 0；结果见 smoke-gitee-result.txt | 【待填】 |
 
 ## 回滚指引
@@ -111,7 +120,7 @@ powershell -ExecutionPolicy Bypass -File smoke-gitee.ps1
 | 用例 | 结果 | 备注 |
 |---|---|---|
 | 1 node --check | 【待填】 | |
-| 2 单轮导出 + validate | 【待填】 | |
+| 2 单轮导出 + validate（含无记录角色） | 【待填】 | 无记录角色须 `latest:null` 且 validate 通过 |
 | 3 带通道推送 | 【待填】 | |
 | 4 单实例锁 | 【待填】 | |
 | 5 杀进程 5 分钟拉起 | 【待填】 | |

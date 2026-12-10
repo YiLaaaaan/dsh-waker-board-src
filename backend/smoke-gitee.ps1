@@ -1,11 +1,13 @@
-# ============================================================
+﻿# ============================================================
 # Gitee 通道 15 分钟冒烟：建仓 → PUT contents → GET 回读校验（循环约 15 分钟）
 #
+# 编码：UTF-8 with BOM（含中文的 .ps1 统一规范；PowerShell 5.1 才能正确解析中文）
 # 执行者：B 机 DSH（手动执行本脚本，不注册计划任务、不无人值守）
 # 凭据：环境变量 GITEE_TOKEN 注入（本文件不含任何令牌；GITEE_OWNER 可选，
 #       不传则通过 /user 接口自动识别当前登录名）。
 # 说明：Gitee v5 Contents API，与导出器 lib/channels.js 中 Gitee 适配器同源验证。
-# 结果：逐轮写入同目录 smoke-gitee-result.txt；有失败轮次退出码为 1。
+# 结果：逐轮写入同目录 smoke-gitee-result.txt；写盘前统一 redact access_token 参数（P3-4）；
+#       有失败轮次退出码为 1。
 # ============================================================
 param(
     [string]$Owner = $env:GITEE_OWNER,
@@ -20,7 +22,9 @@ $api = 'https://gitee.com/api/v5'
 $log = Join-Path $PSScriptRoot 'smoke-gitee-result.txt'
 
 function W($m) {
-    $line = ('[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $m)
+    # P3-4：异常消息可能包含带 access_token 的 URI，写结果文件/控制台前统一脱敏
+    $safe = ([string]$m) -replace 'access_token=[^&\s]+', 'access_token=<REDACTED>'
+    $line = ('[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $safe)
     Add-Content -Path $log -Value $line -Encoding UTF8
     Write-Host $line
 }

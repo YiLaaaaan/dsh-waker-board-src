@@ -2,8 +2,8 @@
 'use strict';
 /**
  * status.json 契约 v2 自验脚本（B 机 DSH 验收用）。
- * 校验：v1 字段全部存在、v2 字段齐全、六态枚举、长度上限、history ≤20、
- *       单文件 <64KB、全文件无凭据字面量。
+ * 校验：v1 字段全部存在（latest 允许 null：无运行记录，v1 语义）、v2 字段齐全、
+ *       六态枚举、长度上限、history ≤20、单文件 <64KB、全文件无凭据字面量。
  * 用法：node validate.js [--file <status.json 路径>]
  * 退出码：0=通过；1=失败（逐条打印失败项）。
  */
@@ -76,22 +76,28 @@ function main() {
   // wakers
   if (Array.isArray(doc.wakers)) {
     for (const w of doc.wakers) {
-      for (const k of V1_WAKER) chk('v1 waker 字段存在: ' + (w && w.role) + '.' + k, w && w[k] !== undefined);
-      const lt = (w && w.latest) || {};
-      chk('latest 为对象: ' + (w && w.role), w && w.latest && typeof w.latest === 'object');
-      for (const k of V1_LATEST) chk('v1 latest 字段存在: ' + (w && w.role) + '.' + k, lt[k] !== undefined);
-      for (const k of V2_LATEST) chk('v2 latest 字段存在: ' + (w && w.role) + '.' + k, lt[k] !== undefined);
-      chk('state 属于六态: ' + (w && w.role), SIX_STATES.includes(lt.state), String(lt.state));
-      chk('session_title ≤40 或 null: ' + (w && w.role), isNullishOrString(lt.session_title, 40));
-      chk('summary ≤100 或 null: ' + (w && w.role), isNullishOrString(lt.summary, 100));
-      chk('error_summary ≤100 或 null: ' + (w && w.role), isNullishOrString(lt.error_summary, 100));
-      chk('state=waiting_human 时 waiting_since 必填: ' + (w && w.role),
+      const role = (w && w.role) || '(未知角色)';
+      for (const k of V1_WAKER) chk('v1 waker 字段存在: ' + role + '.' + k, w && w[k] !== undefined);
+      // P1-1：latest 允许 null（无运行记录，v1 语义）或对象
+      const lt = w ? w.latest : null;
+      chk('latest 为 null 或对象: ' + role,
+        lt === null || (typeof lt === 'object' && !Array.isArray(lt)), String(lt));
+      if (lt === null || typeof lt !== 'object' || Array.isArray(lt)) continue; // 无记录角色：不再断言 state 等字段
+      for (const k of V1_LATEST) chk('v1 latest 字段存在: ' + role + '.' + k, lt[k] !== undefined);
+      for (const k of V2_LATEST) chk('v2 latest 字段存在: ' + role + '.' + k, lt[k] !== undefined);
+      chk('state 属于六态: ' + role, SIX_STATES.includes(lt.state), String(lt.state));
+      // 无记录必须写 latest:null；latest.state='never' 会让 v1 旧解析器报契约错误（P1-1 回归护栏）
+      chk('latest.state 不得为 never（无记录写 latest:null）: ' + role, lt.state !== 'never', String(lt.state));
+      chk('session_title ≤40 或 null: ' + role, isNullishOrString(lt.session_title, 40));
+      chk('summary ≤100 或 null: ' + role, isNullishOrString(lt.summary, 100));
+      chk('error_summary ≤100 或 null: ' + role, isNullishOrString(lt.error_summary, 100));
+      chk('state=waiting_human 时 waiting_since 必填: ' + role,
         lt.state !== 'waiting_human' || isoOk(lt.waiting_since));
-      chk('waiting_since 为 ISO8601 或 null: ' + (w && w.role), lt.waiting_since === null || isoOk(lt.waiting_since));
-      chk('artifacts 为数组: ' + (w && w.role), Array.isArray(lt.artifacts));
+      chk('waiting_since 为 ISO8601 或 null: ' + role, lt.waiting_since === null || isoOk(lt.waiting_since));
+      chk('artifacts 为数组: ' + role, Array.isArray(lt.artifacts));
       const tr = lt.trace || {};
       for (const k of ['queued_ms', 'dispatch_ms', 'exec_ms', 'total_ms']) {
-        chk('trace.' + k + ' 为数字或 null: ' + (w && w.role),
+        chk('trace.' + k + ' 为数字或 null: ' + role,
           tr[k] === null || (typeof tr[k] === 'number' && Number.isFinite(tr[k]) && tr[k] >= 0));
       }
     }
@@ -120,7 +126,7 @@ function main() {
     for (const f of fails) console.log('  - ' + f);
     process.exit(1);
   }
-  console.log('✅ 契约 v2 校验通过（v1 字段齐全 + v2 字段齐全 + 六态枚举合规）');
+  console.log('✅ 契约 v2 校验通过（v1 字段齐全 + v2 字段齐全 + 六态枚举合规；latest 允许 null）');
   process.exit(0);
 }
 

@@ -3,6 +3,7 @@
 /**
  * 常驻外壳 v2：单实例文件锁 + 循环调用 exporter.js + 失败指数退避（60s→240s 封顶）。
  * 每轮日志开头固定写 `started pid=<pid>`，便于看门狗与人工排查对齐轮次。
+ * 未捕获异常：记录日志后立即退出（P3-5），交计划任务重启策略/watchdog 拉起，不带伤驻留。
  *
  * 执行者：B 机 DSH（部署后由计划任务 DSH-WakerExporter 经 run-daemon.cmd 启动）。
  * 启动：node exporter-daemon.js
@@ -30,7 +31,11 @@ if (!lock.ok) {
 }
 process.on('exit', () => lock.release());
 process.on('SIGINT', () => { log('收到停止信号 pid=' + process.pid); process.exit(0); });
-process.on('uncaughtException', (e) => { log('未捕获异常: ' + (e && e.message ? e.message : e)); });
+process.on('uncaughtException', (e) => {
+  // P3-5：记录后立即退出（exit 钩子释放锁），由计划任务重启策略/watchdog 拉起，不带着坏状态继续跑
+  log('未捕获异常，进程退出 pid=' + process.pid + ' ' + (e && e.stack ? String(e.stack).slice(0, 800) : String(e)));
+  process.exit(1);
+});
 
 let failures = 0;
 let rounds = 0;

@@ -3,6 +3,7 @@
  * 契约 v2 组装与尺寸控制。
  * 原则：v1 字段名全部原样保留（snake_case），v2 只增不改不删；
  * 六态枚举冻结：queued / running / waiting_human / done / failed / never；
+ * 无运行记录的角色按 v1 语义写 latest:null（never 仅为内部推导态，不写入 latest.state）；
  * 缺字段一律 null，不省略外层键。
  * 执行者：被 exporter.js / validate.js 引用，无独立执行。
  */
@@ -39,28 +40,14 @@ function extractSummary(run) {
   return null;
 }
 
-/** 单角色 latest 组装：v1 字段全部保留，v2 新字段并排追加 */
+/**
+ * 单角色 latest 组装：
+ *   有运行记录 → 对象（v1 字段全部保留，v2 新字段并排追加）；
+ *   无运行记录 → null（v1 语义；v1 解析器不识别 state='never'，P1-1）。
+ */
 function latestFor(conf, row, waitingSince) {
   if (!row || !row.run) {
-    return {
-      run_id: null,
-      session_id: null,
-      session_title: null,
-      state: 'never',
-      run_status_raw: null,
-      session_status_raw: null,
-      session_runtime_state: null,
-      started_at: null,
-      finished_at: null,
-      duration_ms: null,
-      summary: null,
-      summary_note: null,
-      credits: null,
-      artifacts: [],
-      waiting_since: null,
-      error_summary: null,
-      trace: emptyTrace(),
-    };
+    return null;
   }
   const run = row.run;
   const session = row.session || null;
@@ -136,14 +123,15 @@ function buildPayload(args) {
 }
 
 /**
- * 尺寸控制：单文件必须 <64KB。
+ * 尺寸控制：单文件必须 <64KB（与 validate.js 的 <65536 严格判定一致）。
+ * 边界统一（P3-2）：字节数 >= limit 即收缩，收缩到 < limit 才放行；
  * 收缩顺序：history 从旧到新丢弃 → 每个 artifacts 截到 10 条 → 压缩为无缩进 JSON。
  * 仍超限则抛错（由调用方降级/放弃本轮，绝不写出超限文件）。
  */
 function enforceSize(payload, limitBytes) {
   const limit = Number.isFinite(limitBytes) ? limitBytes : 65536;
   let text = JSON.stringify(payload, null, 2);
-  while (Buffer.byteLength(text, 'utf8') > limit) {
+  while (Buffer.byteLength(text, 'utf8') >= limit) {
     if (payload.history.length) {
       payload.history.pop();
       text = JSON.stringify(payload, null, 2);
@@ -163,8 +151,8 @@ function enforceSize(payload, limitBytes) {
     text = JSON.stringify(payload);
     break;
   }
-  if (Buffer.byteLength(text, 'utf8') > limit) {
-    throw new Error('status.json 超过 ' + limit + ' 字节上限');
+  if (Buffer.byteLength(text, 'utf8') >= limit) {
+    throw new Error('status.json 达到或超过 ' + limit + ' 字节上限');
   }
   return text;
 }
