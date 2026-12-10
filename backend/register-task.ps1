@@ -1,9 +1,15 @@
-# ============================================================
+﻿# ============================================================
 # 高危操作确认书（必读）
 # ------------------------------------------------------------
 # 本脚本会创建/覆盖 2 个 Windows 计划任务（修改系统调度配置）：
-#   1) DSH-WakerExporter          —— 用户登录触发，常驻导出器（run-daemon.cmd）
+#   1) DSH-WakerExporter          —— 用户登录触发，经 wscript 隐藏启动 run-daemon.cmd（常驻）
 #   2) DSH-WakerExporter-Watchdog —— 每 5 分钟一次性触发，看门狗检活并拉起（watchdog.cmd）
+#
+# ⚠ 为什么用 wscript 而不是直接 cmd：
+#   实测（2026-12-10）任务动作为 cmd.exe 时，node 与任务外壳共享控制台，
+#   控制台一旦被关闭（关窗口/父进程退出），node 收到 0xC000013A 被连带杀死。
+#   wscript 启动的 cmd 独占隐藏控制台，父进程退出不再连坐。
+#   ⚠ start-hidden.vbs 必须与本脚本同目录。
 #
 # ⚠ 必须由用户当面确认后、由用户本人在【提权 PowerShell】中执行。
 # ⚠ 禁止无人值守自动运行；B 机 DSH 只负责转交本脚本，不得代为执行。
@@ -40,12 +46,18 @@ try {
         -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $p1 = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-    $a1 = New-ScheduledTaskAction -Execute 'cmd.exe' `
-        -Argument ('/c "' + (Join-Path $root 'run-daemon.cmd') + '"') `
+    # 隐藏启动器：node 独占隐藏控制台，避免父控制台关闭时把导出器连带杀死
+    # （2026-12-10 实测：任务动作为 cmd.exe 时，控制台被关 → 0xC000013A，进程消失）
+    $vbsPath = Join-Path $root 'start-hidden.vbs'
+    if (-not (Test-Path $vbsPath)) {
+        throw ('缺少隐藏启动器：' + $vbsPath + '（应与本脚本同目录）')
+    }
+    $a1 = New-ScheduledTaskAction -Execute 'C:\Windows\System32\wscript.exe' `
+        -Argument ('"' + $vbsPath + '"') `
         -WorkingDirectory $root
     Register-ScheduledTask -TaskName 'DSH-WakerExporter' -Action $a1 -Trigger $t1 `
         -Settings $s1 -Principal $p1 -Force `
-        -Description 'DSH 派单看板 B 机 status.json 导出器常驻（登录触发）' | Out-Null
+        -Description 'DSH 派单看板 B 机 status.json 导出器常驻（登录触发；wscript 隐藏启动，避免控制台连坐）' | Out-Null
     W '任务1 DSH-WakerExporter 已注册（登录触发）'
 
     # ---------- 任务 2：每 5 分钟一次性触发（看门狗） ----------
