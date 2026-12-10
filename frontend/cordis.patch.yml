@@ -1,0 +1,8 @@
+# dsh-waker-board v2 bundle patch：向 web profile roster 插入双面包插件行。
+# profile 由 Electron 独占管理（CLI 安装会被拒绝），安装方式：
+#   1) 在 profile 目录 package.json 的 dependencies 增加 "dsh-waker-board": "link:<本包所在目录>"
+#   2) 在 dsh.profile.bundles 中增加 "dsh-waker-board"
+#   3) 在该目录 pnpm install 后重启应用
+- insert:
+    - id: waker-board
+      name: 'dsh-waker-board'
