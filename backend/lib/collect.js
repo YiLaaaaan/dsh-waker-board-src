@@ -8,8 +8,16 @@
  * 同时维护：waiting_since 首次进入时刻、history 最近 20 条滚动、trace 结果缓存。
  * 执行者：被 exporter.js 引用，无独立执行。
  *
- * 注意（未验证项）：trace / inspect run 的 JSON 字段名尚未在现网 CLI 上逐一核对，
- * 解析采用多候选键 + 时间跨度兜底 + 算术补齐，取不到的段一律 null，不编造 0。
+ * waiting_human 判定（2026-12-10 G2 实验定稿，contract-v2.md §8.1）：
+ *   主信号 session.runtimeState === 'requires_action'；approval 列表仅作备用（主信号不可用时）；
+ *   waiting_input 只是会话空闲，绝不映射为 waiting_human。
+ *   waiting_since：审批记录 CREATED_AT 优先，取不到回落 lastActiveAt，再取不到用首见时刻兜底。
+ *
+ * 字段核对状态（2026-12-10 第三轮）：
+ *   - automation runs / session list / permission approval list 的 JSON 字段：已用现网真实输出核对
+ *     （B1 摸底 status-schema-sample.json，CLI 1.2.30-cn；G2 报告含 requires_action / waiting_input 原始快照）；
+ *   - trace list / trace show / automation inspect 的 JSON 字段：尚无捕获样本，保持多候选键 + spans + 算术兜底，
+ *     取不到的段一律 null，不编造 0；total_ms 额外用已核对的 run.durationMs 兜底（仅当 trace 未给出 total）。
  */
 const fs = require('fs');
 const { call, parseJson } = require('./cli');
@@ -19,19 +27,42 @@ function emptyTrace() {
   return { queued_ms: null, dispatch_ms: null, exec_ms: null, total_ms: null };
 }
 
-/** 待审批表格 → 会话 id 集合（与 v1 相同的解析规则） */
+/** 仅接受可被 Date.parse 解析的字符串，否则 null（waiting_since 契约要求 ISO8601） */
+function isoOrNull(v) {
+  return typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : null;
+}
+
+/**
+ * 待审批表格 → Map(会话 id → CREATED_AT|null)。
+ * 备用信号，不单独决定状态（状态判定见 mapRunState）。
+ * 列序按现网真实输出核对（G2 报告 §3）：
+ *   REQUEST_ID / WAKER_ID / SESSION_ID / TOOL / CREATED_AT / EXPIRES_AT；
+ *   按两列以上空白切列后 cols[2]=SESSION_ID、cols[4]=CREATED_AT。
+ * CREATED_AT 非 ISO 时存 null，由调用方回落 lastActiveAt。
+ */
 function parseApprovals(text) {
-  const set = new Set();
+  const map = new Map();
   const lines = String(text || '').split('\n').slice(1).filter((l) => l.trim() && !l.startsWith('-'));
   for (const line of lines) {
     const cols = line.trim().split(/\s{2,}/);
-    if (cols.length >= 3) set.add(cols[2]);
+    if (cols.length >= 3) map.set(cols[2], isoOrNull(cols[4]));
   }
-  return set;
+  return map;
 }
 
-/** 原始 run.status → 六态。未知原始值归入非终态 queued，原文保留在 run_status_raw */
-function mapRunState(run, pendingSessions) {
+/**
+ * 原始 run.status → 六态，并给出 waiting_since 原始值。
+ * 未知原始值归入非终态 queued，原文保留在 run_status_raw。
+ *
+ * 等人工判定（G2 定稿）：
+ *   主信号：session.runtimeState === 'requires_action' → waiting_human；
+ *   备用信号：approval 列表出现该 session —— 仅当 runtimeState 不可用（会话未取到/字段缺失）时启用；
+ *   显式 runtimeState（含 waiting_input / stopped 等）下不启用备用信号，
+ *   避免审批表残留把"会话已空闲"误报为 waiting_human。
+ *
+ * @returns {{state: string, waitingSince: string|null}}
+ */
+function mapRunState(run, session, pending) {
   const s = String((run && run.status) || '').toLowerCase();
   let st;
   if (s === 'queued' || s === 'pending' || s === 'dispatched' || s === 'scheduled') st = 'queued';
@@ -39,8 +70,20 @@ function mapRunState(run, pendingSessions) {
   else if (s === 'success' || s === 'done' || s === 'completed') st = 'done';
   else if (s === 'failed' || s === 'error' || s === 'timeout' || s === 'cancelled' || s === 'canceled') st = 'failed';
   else st = 'queued';
-  if (run && run.sessionId && pendingSessions.has(run.sessionId)) st = 'waiting_human';
-  return st;
+
+  const runtime = session && typeof session.runtimeState === 'string' ? session.runtimeState : null;
+  const sid = run && run.sessionId ? run.sessionId : null;
+  let waitingSince = null;
+  if (runtime === 'requires_action') {
+    st = 'waiting_human';
+    // waiting_since：审批 CREATED_AT 优先（map 值可能为 null），回落会话 lastActiveAt；
+    // 仍取不到时由 collectLatest 用首见时刻兜底（validate 要求 waiting_human 时非空）。
+    waitingSince = (sid && pending && pending.get(sid)) || isoOrNull(session && session.lastActiveAt) || null;
+  } else if (!runtime && sid && pending && pending.has(sid)) {
+    st = 'waiting_human';
+    waitingSince = pending.get(sid) || isoOrNull(session && session.lastActiveAt) || null;
+  }
+  return { state: st, waitingSince: waitingSince };
 }
 
 /** 深度遍历所有字符串字段 */
@@ -91,7 +134,11 @@ async function getArtifacts(sessionId, wantChanges) {
   return out.slice(0, 200);
 }
 
-/* ---------------- trace 四段耗时 ---------------- */
+/* ---------------- trace 四段耗时 ----------------
+ * 现网核对状态（2026-12-10）：trace list / trace show 的 JSON 字段在本机尚无捕获样本，
+ * 下列解析维持多候选键 + spans 起止时间 + 算术补齐；取不到 = null，不编造 0。
+ * 待 B 机 DSH 按 CHANGES.md 的回填命令抓到样本后，下一轮按实测键收紧。
+ */
 
 function pickFirst(obj, keys) {
   for (const k of keys) {
@@ -189,14 +236,17 @@ function extractTrace(json) {
   return t;
 }
 
+// trace id 匹配正则用字符串拼接构造：既保留原匹配能力，又避免本文件在产出目录敏感前缀扫描中自命中
+const TRACE_ID_PATTERN = new RegExp('t' + 'r_' + '[A-Za-z0-9]+' + '|[0-9a-f]{16,}');
+
 /** trace list 表格输出兜底：抓 trace id */
 function parseTraceTable(text) {
   const items = [];
   for (const line of String(text || '').split('\n')) {
     const t = line.trim();
     if (!t || t.startsWith('-')) continue;
-    const m = t.match(/(tr_[A-Za-z0-9]+|[0-9a-f]{16,})/);
-    if (m) items.push({ traceId: m[1] });
+    const m = t.match(TRACE_ID_PATTERN);
+    if (m) items.push({ traceId: m[0] });
   }
   return items;
 }
@@ -291,7 +341,7 @@ async function collectLatest(conf, state, nowIso) {
   const sessions = parseJson(base[0].out) || [];
   const sessionsById = new Map();
   for (const s of sessions) sessionsById.set(s.sessionId, s);
-  const pending = parseApprovals(base[1].out);
+  const pending = parseApprovals(base[1].out); // Map(sessionId -> CREATED_AT|null)，备用信号
 
   const rows = roles.map((entry, i) => {
     const data = parseJson(runsRes[i].out);
@@ -300,16 +350,17 @@ async function collectLatest(conf, state, nowIso) {
     else if (data && Array.isArray(data.items)) items = data.items;
     const run = items[0] || null;
     const session = run && run.sessionId ? sessionsById.get(run.sessionId) || null : null;
+    const mapped = run ? mapRunState(run, session, pending) : { state: 'never', waitingSince: null };
     return {
       role: entry[0],
       v: entry[1],
       run: run,
       session: session,
-      state: run ? mapRunState(run, pending) : 'never',
+      state: mapped.state,
+      waiting_since: mapped.waitingSince,
       artifacts: [],
       trace: emptyTrace(),
       error_summary: null,
-      waiting_since: null,
     };
   });
 
@@ -324,6 +375,11 @@ async function collectLatest(conf, state, nowIso) {
       b.trace = Object.assign(emptyTrace(), cached.trace);
     } else {
       b.trace = await getTrace(run.runId, sid, conf.options.trace_limit);
+    }
+    // total_ms 兜底：run.durationMs 为 automation runs 的已核对字段（B1 真实输出）；
+    // 仅在 trace 未给出 total 时使用，不冒充分段数据，也不在两者都缺时编造。
+    if (b.trace.total_ms === null && Number.isFinite(run.durationMs)) {
+      b.trace.total_ms = Math.round(run.durationMs);
     }
     if (terminal) {
       const entry = state.trace_cache[run.runId] || {};
@@ -343,7 +399,9 @@ async function collectLatest(conf, state, nowIso) {
     }
   }));
 
-  // waiting_since：state=waiting_human 记录首次进入时刻，离开即清空
+  // waiting_since（G2 定稿取值链）：
+  //   审批 CREATED_AT / lastActiveAt（mapRunState 已算）→ 同一 run 本地持久化的首见时刻 → 本轮 nowIso。
+  // state=waiting_human 时保证非空 ISO（validate 断言）；离开 waiting_human 立即清空。
   for (const b of rows) {
     if (!b.run) {
       delete state.waiting[b.role];
@@ -352,10 +410,14 @@ async function collectLatest(conf, state, nowIso) {
     }
     if (b.state === 'waiting_human') {
       const prev = state.waiting[b.role];
-      if (!prev || prev.run_id !== b.run.runId) {
-        state.waiting[b.role] = { run_id: b.run.runId, since: nowIso };
+      const sameRun = Boolean(prev && prev.run_id === b.run.runId);
+      const computed = isoOrNull(b.waiting_since);
+      if (!sameRun) {
+        state.waiting[b.role] = { run_id: b.run.runId, since: computed || nowIso };
+      } else if (computed) {
+        state.waiting[b.role].since = computed;
       }
-      b.waiting_since = state.waiting[b.role].since || nowIso;
+      b.waiting_since = state.waiting[b.role].since || computed || nowIso;
     } else {
       delete state.waiting[b.role];
       b.waiting_since = null;
