@@ -16,7 +16,10 @@ const { ROOT } = require('./lib/config');
 const { acquireLock } = require('./lib/state');
 
 const LOG = path.join(ROOT, 'exporter.log');
-const BASE_MS = 60 * 1000;
+// 周期预算：v2 单轮实测 24–46 秒，等待 60 秒会把周期推到 84–106 秒，
+// 超过看板与 A 机插件的 90 秒心跳阈值（20261213 切主后实测过期 1 次）。
+// 等待改为 30 秒：周期 ≈54–76 秒，留 14 秒以上余量；本机只读查询不产生 credits。
+const BASE_MS = 30 * 1000;
 const CAP_MS = 240 * 1000;
 
 function log(msg) {
