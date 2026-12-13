@@ -112,9 +112,12 @@ function buildPayload(args) {
       heartbeat_at: args.nowIso,
       pid: Number(process.env.WAKER_DAEMON_PID) || process.pid,
       last_ok_at: state.last_ok_at,
-      last_error: roundError
-        ? clip(roundError, conf.options.last_error_max)
-        : (state.last_error ? clip(state.last_error, conf.options.last_error_max) : null),
+      // 只回显"本轮"错误：成功轮一律 null，不再沿用 state.last_error。
+      // 旧写法会滞后一轮（B 机 20261213 验收点 2 复验记录）：断 CLI 后恢复轮
+      // 已把 state.last_error 清空并前进 last_ok_at，但 status.json 仍挂上一轮
+      // 的 CLI_NOT_FOUND，看板多红一分钟。推送失败等非采集错误仍落 state.last_error
+      // 与 exporter.log 可供排查；看板对"推送断了"的可见性由 heartbeat_at 变旧兜底。
+      last_error: roundError ? clip(roundError, conf.options.last_error_max) : null,
     },
     wakers,
     account: { credits: null, source: 'none' },
