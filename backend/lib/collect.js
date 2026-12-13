@@ -8,8 +8,9 @@
  * 同时维护：waiting_since 首次进入时刻、history 最近 20 条滚动、trace 结果缓存。
  * 执行者：被 exporter.js 引用，无独立执行。
  *
- * waiting_human 判定（2026-12-10 G2 实验定稿，contract-v2.md §8.1）：
- *   主信号 session.runtimeState === 'requires_action'；approval 列表仅作备用（主信号不可用时）；
+ * waiting_human 判定（contract-v2.md §8.1，B 机 12-10 §9 证据修订）：
+ *   唯一触发 = approval pending 表里存在该 session 记录（见 mapRunState）；
+ *   session.runtimeState === 'requires_action' 只作观测字段，不参与判定（实测 54 次全 allow 仍会出现）；
  *   waiting_input 只是会话空闲，绝不映射为 waiting_human。
  *   waiting_since：审批记录 CREATED_AT 优先，取不到回落 lastActiveAt，再取不到用首见时刻兜底。
  *
@@ -343,6 +344,17 @@ async function collectLatest(conf, state, nowIso) {
     call(['permission', 'approval', 'list']),
   ]);
   const runsRes = await Promise.all(runsPromises);
+
+  // 错误可见性（B 机验收点 2）：automation runs 是主数据源，失败不许静默吞掉。
+  // 旧行为：r.out 为空 → parseJson 返回 null → 该角色 state='never' → 被当作“无记录”，
+  // last_error 仍为 null，板子只是全空，排查时看不出是 CLI 装错位置还是真没跑过。
+  // 现在：任一路失败即抛错，由 exporter 的 roundError 落到 last_error（消息里带角色与探测路径）。
+  const runsFails = runsRes
+    .map((r, i) => (r && r.ok ? null : { role: (roles[i] && roles[i][0]) || ('#' + i), msg: (r && r.err) || 'automation runs 返回失败但无错误文本' }))
+    .filter(Boolean);
+  if (runsFails.length) {
+    throw new Error('automation runs 失败：' + runsFails.map((x) => x.role + ' → ' + x.msg).join(' ｜ '));
+  }
 
   const sessions = parseJson(base[0].out) || [];
   const sessionsById = new Map();
