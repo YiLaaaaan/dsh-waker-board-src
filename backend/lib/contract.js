@@ -23,7 +23,7 @@ const V1_LATEST = [
 ];
 // v2 新增区块
 const V2_TOP = ['schemaVersion', 'dispatch_no', 'account', 'history'];
-const V2_EXPORTER = ['heartbeat_at', 'pid', 'last_ok_at', 'last_error'];
+const V2_EXPORTER = ['heartbeat_at', 'pid', 'last_ok_at', 'last_error', 'warnings'];
 const V2_LATEST = ['waiting_since', 'error_summary', 'trace'];
 
 const SUMMARY_NOTE = 'CLI 不提供最终回复文本（transcript 加密存本地），看板只能展示状态与产物路径';
@@ -118,10 +118,11 @@ function buildPayload(args) {
       // 的 CLI_NOT_FOUND，看板多红一分钟。推送失败等非采集错误仍落 state.last_error
       // 与 exporter.log 可供排查；看板对"推送断了"的可见性由 heartbeat_at 变旧兜底。
       last_error: roundError ? clip(roundError, conf.options.last_error_max) : null,
+      warnings: Array.isArray(args.warnings) ? args.warnings : [],
     },
     wakers,
     account: { credits: null, source: 'none' },
-    history: Array.isArray(state.history) ? state.history.slice(0, conf.options.history_limit || 20) : [],
+    history: Array.isArray(state.history) ? state.history.slice(0, conf.options.history_limit || 50) : [],
   };
 }
 

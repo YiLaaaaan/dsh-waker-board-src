@@ -338,7 +338,7 @@ async function collectLatest(conf, state, nowIso) {
   const roles = Object.entries(regRaw.roles || {});
   if (!roles.length) throw new Error('注册表 roles 为空: ' + conf.registry);
 
-  const runsPromises = roles.map((entry) => call(['automation', 'runs', '--waker-id', entry[1].waker_id, '--page-size', '5']));
+  const runsPromises = roles.map((entry) => call(['automation', 'runs', '--waker-id', entry[1].waker_id, '--page-size', '20']));
   const base = await Promise.all([
     call(['session', 'list', '--json']),
     call(['permission', 'approval', 'list']),
@@ -379,6 +379,7 @@ async function collectLatest(conf, state, nowIso) {
       artifacts: [],
       trace: emptyTrace(),
       error_summary: null,
+      allRuns: items,
     };
   });
 
@@ -442,28 +443,99 @@ async function collectLatest(conf, state, nowIso) {
     }
   }
 
-  // history：终态 run 去重追加，按 finished_at 倒序，滚动保留最近 N 条（默认 20）
-  for (const b of rows) {
-    if (!b.run || (b.state !== 'done' && b.state !== 'failed')) continue;
-    if (!b.run.finishedAt) continue;
-    if (state.history.some((h) => h && h.run_id === b.run.runId)) continue;
-    state.history.push({
-      run_id: b.run.runId,
-      role: b.role,
-      state: b.state,
-      finished_at: b.run.finishedAt,
-      total_ms: b.trace && Number.isFinite(b.trace.total_ms)
-        ? b.trace.total_ms
-        : (Number.isFinite(b.run.durationMs) ? b.run.durationMs : null),
-      error_summary: b.error_summary || null,
-    });
+  // history（契约 v2.1）：遍历每个角色 CLI 返回的全部 run（不只第一条）。
+  // 所有终态（done/failed 且有 finishedAt）run 进历史池，按 run_id 去重（同 id 新数据覆盖）。
+  // 每条补 session_title（≤120）与 artifacts（≤12 文件名，只写文件名）。
+  const TERMINAL_STATE = (s) => {
+    const v = String(s || '').toLowerCase();
+    if (v === 'success' || v === 'done' || v === 'completed') return 'done';
+    if (v === 'failed' || v === 'error' || v === 'timeout' || v === 'cancelled' || v === 'canceled') return 'failed';
+    return null;
+  };
+  const histMap = new Map();
+  for (const h of (state.history || [])) {
+    if (!h || !h.run_id) continue;
+    // v2 -> v2.1 迁移：旧条目没有 session_title / artifacts，补默认值
+    if (h.session_title === undefined) h.session_title = null;
+    if (!Array.isArray(h.artifacts)) h.artifacts = [];
+    histMap.set(h.run_id, h);
   }
-  state.history.sort((a, b) => {
-    const ta = Date.parse((a && a.finished_at) || '') || 0;
-    const tb = Date.parse((b && b.finished_at) || '') || 0;
-    return tb - ta;
-  });
-  state.history = state.history.slice(0, conf.options.history_limit || 20);
+
+  const retainMs = 30 * 24 * 60 * 60 * 1000;
+  const recentCutoff = Date.parse(nowIso) - retainMs;
+  if (!state.artifact_cache) state.artifact_cache = {};
+  const needArtifacts = [];
+
+  for (const b of rows) {
+    for (const run of (b.allRuns || [])) {
+      if (!run || !run.runId || !run.finishedAt) continue;
+      const st = TERMINAL_STATE(run.status);
+      if (!st) continue;
+      if (Date.parse(run.finishedAt) < recentCutoff) continue;
+
+      const sid = run.sessionId || null;
+      const sess = sid ? sessionsById.get(sid) || null : null;
+      const prevEntry = histMap.get(run.runId);
+      const cachedArts = Array.isArray(state.artifact_cache[run.runId]) ? state.artifact_cache[run.runId] : null;
+      const title = sess && typeof sess.title === 'string'
+        ? clip(sess.title, 120)
+        : (prevEntry && typeof prevEntry.session_title === 'string' ? prevEntry.session_title : null);
+
+      const entry = {
+        run_id: run.runId,
+        role: b.role,
+        state: st,
+        session_title: title,
+        finished_at: run.finishedAt,
+        total_ms: Number.isFinite(run.durationMs)
+          ? Math.round(run.durationMs)
+          : (prevEntry && Number.isFinite(prevEntry.total_ms) ? prevEntry.total_ms : null),
+        error_summary: prevEntry && typeof prevEntry.error_summary === 'string' ? prevEntry.error_summary : null,
+        artifacts: cachedArts
+          ? cachedArts.slice(0, 12)
+          : (prevEntry && Array.isArray(prevEntry.artifacts) ? prevEntry.artifacts.slice(0, 12) : []),
+      };
+
+      if (b.run && b.run.runId === run.runId) {
+        // 最新一条：trace / error_summary / artifacts 已在本轮采到，优先用
+        if (b.trace && Number.isFinite(b.trace.total_ms)) entry.total_ms = b.trace.total_ms;
+        if (b.error_summary) entry.error_summary = clip(b.error_summary, 100);
+        if (Array.isArray(b.artifacts)) {
+          entry.artifacts = b.artifacts.slice(0, 12);
+          state.artifact_cache[run.runId] = entry.artifacts;
+        }
+      } else if (!cachedArts && sid) {
+        needArtifacts.push({ runId: run.runId, sessionId: sid });
+      }
+      histMap.set(run.runId, entry);
+    }
+  }
+
+  // 只为没有缓存的历史 run 拉产物（并发 6），失败不阻塞
+  let ai = 0;
+  async function artWorker() {
+    while (ai < needArtifacts.length) {
+      const cur = needArtifacts[ai++];
+      try {
+        const arts = await getArtifacts(cur.sessionId, false);
+        state.artifact_cache[cur.runId] = Array.isArray(arts) ? arts.slice(0, 12) : [];
+        const e = histMap.get(cur.runId);
+        if (e) e.artifacts = state.artifact_cache[cur.runId];
+      } catch { /* ignore */ }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, needArtifacts.length) }, () => artWorker()));
+
+  state.history = Array.from(histMap.values())
+    .filter((h) => h && Number.isFinite(Date.parse(h.finished_at)) && Date.parse(h.finished_at) >= recentCutoff)
+    .sort((a, b) => (Date.parse(b.finished_at) || 0) - (Date.parse(a.finished_at) || 0));
+  if (state.history.length > 4000) state.history = state.history.slice(0, 4000);
+
+  // artifact_cache 裁剪：最多保留 500 条
+  if (state.artifact_cache) {
+    const ak = Object.keys(state.artifact_cache);
+    if (ak.length > 500) for (const k of ak.slice(0, ak.length - 500)) delete state.artifact_cache[k];
+  }
 
   // trace_cache 裁剪：超出上限丢最旧
   const keys = Object.keys(state.trace_cache);
