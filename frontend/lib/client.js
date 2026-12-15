@@ -50,6 +50,14 @@ var HISTORY_RANGES = [
 ];
 var HISTORY_PAGE_SIZE = 20;
 var HISTORY_LIMIT = 500;
+// 历史空态提示按当前时间档给出下一档；30 天无记录不再提示。
+var HISTORY_EMPTY_HINTS = {
+  today: '可切换到「7 天」或「30 天」查看更早的记录',
+  '7d': '可切换到「30 天」查看更早的记录',
+  '30d': ''
+};
+// 看板根容器固定撑满视口可用高度（宿主顶栏 72px），不再由内容高度决定。
+var BOARD_VIEW_HEIGHT = 'calc(100vh - 72px)';
 
 // 形态三档：只决定默认通道，之后仍可改；custom 不改当前通道。
 var FORM_OPTIONS = [
@@ -164,25 +172,28 @@ function normArtifacts(a) {
   return str ? [str] : [];
 }
 
-// 新主卡与左栏共用的展示态计算：离线优先，其次「完成（无产物）」降级。
+// 新主卡与左栏共用的展示态计算：运行状态始终保留为主标签（含「完成（无产物）」降级），
+// 导出器离线只作为独立标记，不再覆盖真实运行状态。
 function wakerDisplayInfo(w, forceOffline) {
   var runState = w && w.state ? w.state : null;
   var rawDisplay = w && (w.display || w.state) ? (w.display || w.state) : 'unknown';
   var offline = forceOffline === true || rawDisplay === 'exporter_offline';
-  var displayKey = offline ? 'exporter_offline' : rawDisplay;
-  var meta = STATE_META[displayKey] || STATE_META.unknown;
+  var stateKey = (runState && STATE_META[runState]) ? runState
+    : (rawDisplay !== 'exporter_offline' && STATE_META[rawDisplay] ? rawDisplay : 'unknown');
+  var meta = STATE_META[stateKey] || STATE_META.unknown;
   var arts = normArtifacts(safePick(w, 'artifacts'));
   var summary = safePick(w, 'summary');
-  var noOutput = !offline && runState === 'done' && arts.length === 0 && !summary;
+  var noOutput = runState === 'done' && arts.length === 0 && !summary;
   var shownMeta = noOutput ? DONE_NO_OUTPUT_META : meta;
-  var shortLabel = offline ? '陈旧·离线' : shownMeta.label;
   return {
     runState: runState,
     offline: offline,
-    displayKey: displayKey,
+    displayKey: offline ? 'exporter_offline' : rawDisplay,
+    stateKey: stateKey,
     meta: meta,
     shownMeta: shownMeta,
-    shortLabel: shortLabel,
+    shortLabel: shownMeta.label,
+    offlineLabel: '陈旧·离线',
     noOutput: noOutput,
     arts: arts,
     summary: summary
@@ -380,7 +391,10 @@ function LatestCard(props) {
 
   var top = h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
     h('span', { style: kickerStyle }, '最新派单'),
-    h(StatusTag, { color: meta.color, label: meta.label })
+    h('div', { style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6, flexWrap: 'wrap' } },
+      h(StatusTag, { color: meta.color, label: meta.label }),
+      info.offline ? h(StatusTag, { color: '#9ca3af', label: info.offlineLabel, small: true }) : null
+    )
   );
   if (runState === 'never') {
     return h('div', { style: Object.assign({}, CARD, { border: border, opacity: 0.6 }) },
@@ -488,11 +502,12 @@ function WakerItem(props) {
   var dim = info.offline || info.runState === 'never';
   var strip = Boolean(props.strip);
   var avatarSize = strip ? 24 : 28;
+  var stateText = info.shortLabel + (info.offline ? ' · ' + info.offlineLabel : '');
   return h('button', {
     type: 'button',
     onClick: function () { if (props.onSelect) props.onSelect(role); },
     'aria-pressed': sel ? 'true' : 'false',
-    title: label + ' · ' + info.shortLabel + (when ? ' · ' + when : ''),
+    title: label + ' · ' + stateText + (when ? ' · ' + when : ''),
     style: {
       display: 'flex', alignItems: 'center', gap: strip ? 7 : 9,
       padding: strip ? '6px 9px' : '8px 9px',
@@ -513,7 +528,7 @@ function WakerItem(props) {
       h('span', { style: { fontSize: strip ? 13 : 13.5, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' } }, label),
       h('span', { style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 11.5, color: MUTED.color, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 } },
         h('span', { style: { width: 7, height: 7, borderRadius: 4, background: info.shownMeta.color, display: 'inline-block', flex: '0 0 auto' } }),
-        h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, info.shortLabel + (when ? ' · ' + when : ''))
+        h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, stateText + (when ? ' · ' + when : ''))
       )
     )
   );
@@ -523,16 +538,16 @@ function WakerSidebar(props) {
   var wakers = props.wakers || [];
   var snap = props.snap;
   var schemaText = snap && snap.schemaVersion != null ? 'v' + snap.schemaVersion : '-';
-  return h('aside', { 'aria-label': 'Waker 列表', style: { flex: '0 0 240px', width: 240, minWidth: 0, boxSizing: 'border-box', borderRight: '1px solid rgba(128,128,128,0.22)', display: 'flex', flexDirection: 'column' } },
-    h('div', { style: { padding: '14px 14px 6px', fontSize: 12.5, fontWeight: 700, letterSpacing: '0.04em', color: MUTED.color } }, 'Waker 派单看板'),
-    h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '4px 8px 10px' } },
+  return h('aside', { 'aria-label': 'Waker 列表', style: { flex: '0 0 240px', width: 240, minWidth: 0, minHeight: 0, boxSizing: 'border-box', borderRight: '1px solid rgba(128,128,128,0.22)', display: 'flex', flexDirection: 'column', overflow: 'hidden' } },
+    h('div', { style: { padding: '14px 14px 6px', fontSize: 12.5, fontWeight: 700, letterSpacing: '0.04em', color: MUTED.color, flex: '0 0 auto' } }, 'Waker 派单看板'),
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '4px 8px 10px', flex: '1 1 auto', minHeight: 0, overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain', WebkitOverflowScrolling: 'touch' } },
       wakers.length
         ? wakers.map(function (w, i) {
             return h(WakerItem, { key: (w && w.role) || ('w' + i), w: w, strip: false, selected: props.selectedRole === (w && w.role), forceOffline: props.forceOffline, onSelect: props.onSelect });
           })
         : h('div', { style: Object.assign({}, MUTED, { padding: '6px 6px' }) }, 'status.json 无 wakers 行')
     ),
-    h('div', { style: { marginTop: 'auto', padding: '10px 14px', borderTop: '1px solid rgba(128,128,128,0.18)', display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11.5, color: MUTED.color } },
+    h('div', { style: { flex: '0 0 auto', marginTop: 'auto', padding: '10px 14px', borderTop: '1px solid rgba(128,128,128,0.18)', display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11.5, color: MUTED.color } },
       h('span', null, '最近检查 ' + (props.fetchedAt ? fmtTime(props.fetchedAt) : '-')),
       h('span', null, '契约 ' + schemaText)
     )
@@ -541,7 +556,7 @@ function WakerSidebar(props) {
 
 function WakerStrip(props) {
   var wakers = props.wakers || [];
-  return h('div', { 'aria-label': 'Waker 列表', style: { display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', overflowY: 'hidden', padding: '8px 10px', borderBottom: '1px solid rgba(128,128,128,0.22)', boxSizing: 'border-box', width: '100%', WebkitOverflowScrolling: 'touch' } },
+  return h('div', { 'aria-label': 'Waker 列表', style: { flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', overflowY: 'hidden', padding: '8px 10px', borderBottom: '1px solid rgba(128,128,128,0.22)', boxSizing: 'border-box', width: '100%', WebkitOverflowScrolling: 'touch' } },
     wakers.length
       ? wakers.map(function (w, i) {
           return h(WakerItem, { key: (w && w.role) || ('w' + i), w: w, strip: true, selected: props.selectedRole === (w && w.role), forceOffline: props.forceOffline, onSelect: props.onSelect });
@@ -573,9 +588,9 @@ function BoardFoot(props) {
 
 function SidebarLoading(props) {
   if (props.narrow) {
-    return h('div', { style: { padding: '10px 12px', borderBottom: '1px solid rgba(128,128,128,0.22)' } }, h('span', { style: MUTED }, '加载中…'));
+    return h('div', { style: { flex: '0 0 auto', padding: '10px 12px', borderBottom: '1px solid rgba(128,128,128,0.22)' } }, h('span', { style: MUTED }, '加载中…'));
   }
-  return h('aside', { 'aria-label': 'Waker 列表（加载中）', style: { flex: '0 0 240px', width: 240, boxSizing: 'border-box', borderRight: '1px solid rgba(128,128,128,0.22)', padding: '14px 14px' } },
+  return h('aside', { 'aria-label': 'Waker 列表（加载中）', style: { flex: '0 0 240px', width: 240, minHeight: 0, boxSizing: 'border-box', borderRight: '1px solid rgba(128,128,128,0.22)', padding: '14px 14px', overflow: 'hidden' } },
     h('div', { style: { fontSize: 12.5, fontWeight: 700, letterSpacing: '0.04em', color: MUTED.color } }, 'Waker 派单看板'),
     h('div', { style: Object.assign({}, MUTED, { marginTop: 10 }) }, '加载中…')
   );
@@ -662,6 +677,7 @@ function HistorySection(props) {
   var roleLabel = props.roleLabel || '-';
   var reloadSeq = props.reloadSeq || 0;
   var narrow = Boolean(props.narrow);
+  var histTitle = role ? ('历史记录 · ' + (roleLabel && roleLabel !== '?' ? roleLabel : roleLabelOf(role))) : '历史记录';
 
   var stRange = useState('7d');
   var range = stRange[0];
@@ -831,6 +847,7 @@ function HistorySection(props) {
     );
   } else if (!items.length) {
     var kw = query;
+    var emptyHint = (!kw && HISTORY_EMPTY_HINTS[range]) ? HISTORY_EMPTY_HINTS[range] : '';
     body = h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, padding: '24px 12px', textAlign: 'center', color: MUTED.color, fontSize: 13 } },
       h('div', null, kw ? ('没有匹配「' + kw + '」的记录') : '该时间范围内暂无记录'),
       kw
@@ -839,7 +856,7 @@ function HistorySection(props) {
             onClick: function () { clearKeyword(true); },
             style: { padding: '3px 12px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12.5, fontFamily: 'inherit' }
           }, '清空筛选')
-        : (range !== '30d' ? h('div', { style: { fontSize: 12 } }, '可切换到「7 天」或「30 天」查看更早的记录') : null)
+        : (emptyHint ? h('div', { style: { fontSize: 12 } }, emptyHint) : null)
     );
   } else {
     var shown = items.slice(0, visibleCount);
@@ -871,10 +888,10 @@ function HistorySection(props) {
     hintNodes.push(h('div', { key: 'missing', style: { fontSize: 11.5, color: MUTED.color, marginTop: 4, wordBreak: 'break-word' } }, '分片缺失：' + missing.join('；')));
   }
 
-  return h('section', { 'aria-label': '历史记录', style: Object.assign({}, CARD, { padding: narrow ? '12px' : '14px 16px' }) },
+  return h('section', { 'aria-label': '历史记录', style: Object.assign({}, CARD, { padding: narrow ? '12px' : '14px 16px', display: 'flex', flexDirection: 'column', flex: '1 1 auto', minWidth: 0 }) },
     h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px 12px', flexWrap: 'wrap' } },
       h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', minWidth: 0 } },
-        h('h2', { style: { margin: 0, fontSize: 15, fontWeight: 650 } }, '历史记录 · ' + roleLabel),
+        h('h2', { style: { margin: 0, fontSize: 15, fontWeight: 650 } }, histTitle),
         h('span', { style: { fontSize: 12, color: MUTED.color, whiteSpace: 'nowrap' } }, countText)
       ),
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: narrow ? '1 1 100%' : '0 1 auto', minWidth: 0 } },
@@ -1623,6 +1640,17 @@ function WakerBoardPanel() {
           : h(StatusTag, { color: '#9ca3af', label: '导出器离线' + (exporter.age_s != null ? ' · ' + exporter.age_s + 's 未心跳' : '') }))
       : null,
     h('span', { style: { flex: '1 1 auto' } }),
+    !view ? h('button', {
+      type: 'button',
+      onClick: openSettings,
+      disabled: Boolean(modal),
+      'aria-label': '打开看板设置',
+      style: Object.assign({}, BTN_SECONDARY, {
+        fontSize: 12.5, padding: '5px 12px', fontFamily: 'inherit', flex: '0 0 auto',
+        opacity: modal ? 0.6 : 1,
+        cursor: modal ? 'default' : 'pointer'
+      })
+    }, '⚙ 设置') : null,
     h('button', {
       type: 'button',
       onClick: function () { load(true); },
@@ -1690,33 +1718,43 @@ function WakerBoardPanel() {
       h('div', { key: 'guide' }, guide)
     ];
   } else {
-    mainChildren = [h('div', { key: 'top', style: { minWidth: 0 } }, header, cfgHint, errBar)];
+    mainChildren = [h('div', { key: 'top', style: { minWidth: 0, flex: '0 0 auto' } }, header, cfgHint, errBar)];
     if (!view) {
-      mainChildren.push(h('div', { key: 'noview', style: { minWidth: 0 } },
+      mainChildren.push(h('div', { key: 'noview', style: { minWidth: 0, flex: '0 0 auto' } },
         loadErr
           ? h('div', { style: Object.assign({}, CARD, { padding: '20px 16px', display: 'flex', flexDirection: 'column', gap: 6 }) },
               h('div', { style: { fontSize: 13.5, fontWeight: 600 } }, '尚未取到数据'),
-              h('div', { style: Object.assign({}, MUTED, { lineHeight: 1.5 }) }, '请点击「重试」或右上角「立即刷新」重新取数。')
+              h('div', { style: Object.assign({}, MUTED, { lineHeight: 1.5 }) }, '请点击「重试」或右上角「立即刷新」重新取数；配置有误可点右上角「⚙ 设置」调整。')
             )
           : firstLoadingNode
       ));
     } else {
       var viewT = view.t;
       var bodyFetchedAt = (view.body && view.body.fetched_at) ? view.body.fetched_at : null;
-      mainChildren.push(h('div', { key: 'cards', style: { display: 'grid', gridTemplateColumns: narrow ? 'minmax(0, 1fr)' : 'minmax(0, 1.4fr) minmax(0, 0.8fr)', gap: 12, alignItems: 'start', marginBottom: 12, minWidth: 0 } },
+      mainChildren.push(h('div', { key: 'cards', style: { display: 'grid', gridTemplateColumns: narrow ? 'minmax(0, 1fr)' : 'minmax(0, 1.4fr) minmax(0, 0.8fr)', gap: 12, alignItems: 'start', marginBottom: 12, minWidth: 0, flex: '0 0 auto' } },
         h(LatestCard, { w: activeWaker, snapExists: Boolean(snap), forceOffline: exporterOffline }),
         h(ConnCard, { exporter: exporter, fetchedAt: bodyFetchedAt || viewT, channelText: channelText, onOpenSettings: openSettings })
       ));
-      mainChildren.push(h('div', { key: 'hist', style: { marginBottom: 12, minWidth: 0 } },
-        h(HistorySection, { role: activeRole, roleLabel: roleLabelOf(activeRole), reloadSeq: histSeq, narrow: narrow })
+      mainChildren.push(h('div', { key: 'hist', style: { flex: '1 0 auto', display: 'flex', flexDirection: 'column', marginBottom: 12, minWidth: 0 } },
+        h(HistorySection, { role: activeRole, roleLabel: activeRole ? roleLabelOf(activeRole) : '', reloadSeq: histSeq, narrow: narrow })
       ));
-      mainChildren.push(h('div', { key: 'foot', style: { minWidth: 0 } },
+      mainChildren.push(h('div', { key: 'foot', style: { flex: '0 0 auto', minWidth: 0 } },
         h(BoardFoot, { snap: snap, viewT: viewT, fetchedAt: bodyFetchedAt })
       ));
     }
   }
 
-  var rightCol = h('div', { role: 'main', style: { flex: '1 1 auto', minWidth: 0, padding: narrow ? '10px 10px 14px' : '14px 18px 12px', boxSizing: 'border-box' } }, mainChildren);
+  var rightCol = h('div', {
+    role: 'main',
+    style: {
+      flex: '1 1 auto', minWidth: 0, minHeight: 0,
+      padding: narrow ? '10px 10px 14px' : '14px 18px 12px',
+      boxSizing: 'border-box',
+      display: 'flex', flexDirection: 'column',
+      overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain',
+      WebkitOverflowScrolling: 'touch'
+    }
+  }, mainChildren);
 
   var leftCol;
   if (cfgLoading || (cfgComplete && !view && !loadErr)) {
@@ -1728,9 +1766,9 @@ function WakerBoardPanel() {
       leftCol = h(WakerSidebar, { wakers: wakers, snap: snap, fetchedAt: view && view.body ? view.body.fetched_at : null, selectedRole: activeRole, forceOffline: exporterOffline, onSelect: selectRole });
     }
   } else if (narrow) {
-    leftCol = h('div', { style: { padding: '10px 12px', borderBottom: '1px solid rgba(128,128,128,0.22)' } }, h('span', { style: MUTED }, cfgComplete ? '暂无数据' : '尚未配置'));
+    leftCol = h('div', { style: { flex: '0 0 auto', padding: '10px 12px', borderBottom: '1px solid rgba(128,128,128,0.22)' } }, h('span', { style: MUTED }, cfgComplete ? '暂无数据' : '尚未配置'));
   } else {
-    leftCol = h('aside', { 'aria-label': 'Waker 列表', style: { flex: '0 0 240px', width: 240, boxSizing: 'border-box', borderRight: '1px solid rgba(128,128,128,0.22)', padding: '14px 14px' } },
+    leftCol = h('aside', { 'aria-label': 'Waker 列表', style: { flex: '0 0 240px', width: 240, minHeight: 0, boxSizing: 'border-box', borderRight: '1px solid rgba(128,128,128,0.22)', padding: '14px 14px', overflow: 'hidden' } },
       h('div', { style: { fontSize: 12.5, fontWeight: 700, letterSpacing: '0.04em', color: MUTED.color } }, 'Waker 派单看板'),
       h('div', { style: Object.assign({}, MUTED, { marginTop: 10 }) }, cfgComplete ? '暂无数据' : '尚未配置')
     );
@@ -1738,8 +1776,9 @@ function WakerBoardPanel() {
 
   var root = h('div', {
     style: {
-      width: '100%', boxSizing: 'border-box', maxHeight: 'calc(100vh - 72px)',
-      overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain',
+      width: '100%', boxSizing: 'border-box',
+      height: BOARD_VIEW_HEIGHT, minHeight: BOARD_VIEW_HEIGHT, maxHeight: BOARD_VIEW_HEIGHT,
+      overflow: 'hidden',
       display: 'flex', flexDirection: narrow ? 'column' : 'row', alignItems: 'stretch', minWidth: 0
     }
   }, leftCol, rightCol);
