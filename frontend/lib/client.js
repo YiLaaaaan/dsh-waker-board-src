@@ -56,8 +56,6 @@ var HISTORY_EMPTY_HINTS = {
   '7d': '可切换到「30 天」查看更早的记录',
   '30d': ''
 };
-// 看板根容器固定撑满视口可用高度（宿主顶栏 72px），不再由内容高度决定。
-var BOARD_VIEW_HEIGHT = 'calc(100vh - 72px)';
 
 // 形态三档：只决定默认通道，之后仍可改；custom 不改当前通道。
 var FORM_OPTIONS = [
@@ -1774,10 +1772,11 @@ function WakerBoardPanel() {
     );
   }
 
+  // 根容器不写死视口高度：父级为 display:contents，本节点直接作为宿主 mainPanel 纵向 flex 子项撑满剩余高度。
   var root = h('div', {
     style: {
       width: '100%', boxSizing: 'border-box',
-      height: BOARD_VIEW_HEIGHT, minHeight: BOARD_VIEW_HEIGHT, maxHeight: BOARD_VIEW_HEIGHT,
+      height: 'auto', minHeight: 0, maxHeight: 'none', flex: '1 1 auto',
       overflow: 'hidden',
       display: 'flex', flexDirection: narrow ? 'column' : 'row', alignItems: 'stretch', minWidth: 0
     }
@@ -1837,7 +1836,3 @@ exports.apply = apply;
 exports.inject = inject;
 return module.exports;
 }});
-
-
-
-
