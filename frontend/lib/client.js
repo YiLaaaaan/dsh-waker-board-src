@@ -5,12 +5,13 @@ Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' });
 var react = require('react');
 var useState = react.useState;
 var useEffect = react.useEffect;
-var useCallback = react.useCallback;
+var useRef = react.useRef;
 var h = react.createElement;
 
 var API_BASE = 'api/waker-board/';
 
 var ROLE_LABELS = { product: '产品顾问', frontend: '前端', backend: '后端', qa: '测试' };
+var ROLE_AVATAR = { product: '产', frontend: '前', backend: '后', qa: '测' };
 
 // 契约 v2 六态冻结（queued/running/waiting_human/done/failed/never）；
 // unknown 为 v1 遗留读入容忍，exporter_offline 为心跳 >90s 的展示态。
@@ -25,20 +26,32 @@ var STATE_META = {
   exporter_offline: { color: '#4b5563', label: '陈旧 · 导出器离线' }
 };
 
-var CARD = { border: '1px solid rgba(128,128,128,0.28)', borderRadius: 8, padding: '8px 10px' };
+// 最新派单卡「完成（无产物）」降级标签：不改后端 state，仅前端展示。
+var DONE_NO_OUTPUT_META = { color: '#9ca3af', label: '完成（无产物）' };
+
+var CARD = { border: '1px solid rgba(128,128,128,0.28)', borderRadius: 10, padding: '12px 14px', minWidth: 0, boxSizing: 'border-box' };
 var MUTED = { color: 'rgba(128,128,128,0.85)', fontSize: 12 };
 var INPUT = { width: '100%', boxSizing: 'border-box', padding: '6px 8px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', fontSize: 13, fontFamily: 'inherit' };
-var INPUT_MONO = Object.assign({}, INPUT, { fontFamily: 'monospace' });
 var BTN_PRIMARY = { padding: '5px 16px', borderRadius: 6, border: 'none', background: '#3b82f6', color: '#fff', cursor: 'pointer', fontSize: 13 };
 var BTN_SECONDARY = { padding: '5px 16px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 13 };
 var BTN_SMALL = { padding: '3px 12px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 13 };
 
-// 历史列表：面板底部常被视口裁掉，改为列表区自身滚动，避免'看不到下面'
-var HISTORY_SCROLL = { maxHeight: 380, overflowY: 'auto', overscrollBehavior: 'contain', display: 'flex', flexDirection: 'column', gap: 2, paddingRight: 6, paddingTop: 6, borderTop: '1px solid rgba(128,128,128,0.18)' };
+// 设置弹窗用固定深色面板，保证在宿主深/浅主题下文字与控件对比度都足够。
+var MODAL_BG = '#151b2b';
+var MODAL_TEXT = '#e5e7eb';
+var MODAL_MUTED = '#9ca3af';
+var MODAL_INPUT_BG = '#0f1524';
+var MODAL_BORDER = 'rgba(148,163,184,0.32)';
 
-var STEP_LABELS = ['形态', '通道', '凭据 / 路径', '产出目录', '完成校验'];
+var HISTORY_RANGES = [
+  { id: 'today', label: '今天' },
+  { id: '7d', label: '7 天' },
+  { id: '30d', label: '30 天' }
+];
+var HISTORY_PAGE_SIZE = 20;
+var HISTORY_LIMIT = 500;
 
-// 形态三档：只决定默认通道，之后仍可改。
+// 形态三档：只决定默认通道，之后仍可改；custom 不改当前通道。
 var FORM_OPTIONS = [
   { id: 'single', label: '单机', desc: '本机同时跑导出器与看板：local-file 通道读本地 status.json' },
   { id: 'dual', label: '双机', desc: 'B 机导出器写远端仓，本机经 github / gitee 通道读取' },
@@ -47,9 +60,11 @@ var FORM_OPTIONS = [
 
 var CHANNEL_OPTIONS = [
   { id: 'github', label: 'GitHub', desc: 'Contents API：owner / repo / path + 凭据文件路径' },
-  { id: 'gitee', label: 'Gitee', desc: 'api.gitee.com v5 contents（适配器已写，未实测 · TODO-冒烟）' },
+  { id: 'gitee', label: 'Gitee', desc: 'api.gitee.com v5 contents（适配器已写，未实测）' },
   { id: 'local-file', label: '本地文件', desc: '直接读本机 status.json 绝对路径，无需凭据' }
 ];
+
+var FIELD_ORDER = ['owner', 'repo', 'path', 'ref', 'tokenFile', 'filePath'];
 
 function channelLabel(id) {
   for (var i = 0; i < CHANNEL_OPTIONS.length; i++) {
@@ -58,10 +73,50 @@ function channelLabel(id) {
   return id || '?';
 }
 
+function roleLabelOf(role) {
+  return ROLE_LABELS[role] || role || '?';
+}
+
+function roleAvatarOf(role) {
+  if (ROLE_AVATAR[role]) return ROLE_AVATAR[role];
+  var lab = ROLE_LABELS[role] || role || '?';
+  return String(lab).slice(0, 1);
+}
+
+function pad2(n) {
+  return n < 10 ? '0' + n : String(n);
+}
+
 function fmtTime(iso) {
   if (!iso) return '-';
   var d = new Date(iso);
   return isNaN(d.getTime()) ? String(iso) : d.toLocaleTimeString();
+}
+
+function fmtDateShort(iso) {
+  if (!iso) return '';
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+function fmtSideWhen(iso) {
+  if (!iso) return '';
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  var now = new Date();
+  var sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return sameDay
+    ? pad2(d.getHours()) + ':' + pad2(d.getMinutes())
+    : pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+function fmtFullDateTime(iso) {
+  if (!iso) return '-';
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' '
+    + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
 }
 
 function fmtDuration(ms) {
@@ -83,6 +138,108 @@ function pick(w, key) {
   if (w[key] != null) return w[key];
   if (w.latest && w.latest[key] != null) return w.latest[key];
   return null;
+}
+
+function safePick(w, key) {
+  if (!w || typeof w !== 'object') return null;
+  return pick(w, key);
+}
+
+// 产物既可能是字符串数组，也可能缺失或为单个字符串/对象，渲染前统一归一为字符串数组。
+function normArtifacts(a) {
+  if (a == null) return [];
+  var out = [];
+  if (Array.isArray(a)) {
+    for (var i = 0; i < a.length; i++) {
+      var x = a[i];
+      if (x == null) continue;
+      var s = (typeof x === 'object' && x.path) ? String(x.path) : String(x);
+      if (s) out.push(s);
+    }
+    return out;
+  }
+  if (typeof a === 'string') return a ? [a] : [];
+  if (typeof a === 'object' && a.path) return [String(a.path)];
+  var str = String(a);
+  return str ? [str] : [];
+}
+
+// 新主卡与左栏共用的展示态计算：离线优先，其次「完成（无产物）」降级。
+function wakerDisplayInfo(w, forceOffline) {
+  var runState = w && w.state ? w.state : null;
+  var rawDisplay = w && (w.display || w.state) ? (w.display || w.state) : 'unknown';
+  var offline = forceOffline === true || rawDisplay === 'exporter_offline';
+  var displayKey = offline ? 'exporter_offline' : rawDisplay;
+  var meta = STATE_META[displayKey] || STATE_META.unknown;
+  var arts = normArtifacts(safePick(w, 'artifacts'));
+  var summary = safePick(w, 'summary');
+  var noOutput = !offline && runState === 'done' && arts.length === 0 && !summary;
+  var shownMeta = noOutput ? DONE_NO_OUTPUT_META : meta;
+  var shortLabel = offline ? '陈旧·离线' : shownMeta.label;
+  return {
+    runState: runState,
+    offline: offline,
+    displayKey: displayKey,
+    meta: meta,
+    shownMeta: shownMeta,
+    shortLabel: shortLabel,
+    noOutput: noOutput,
+    arts: arts,
+    summary: summary
+  };
+}
+
+// 历史行状态标签：failed 只显示红色「失败」；done 且无产物且无错误时灰色「完成（无产物）」。
+function historyStatus(e) {
+  if (e && e.state === 'done') {
+    var arts = normArtifacts(e.artifacts);
+    var err = e.error_summary ? String(e.error_summary).trim() : '';
+    if (arts.length === 0 && !err) return DONE_NO_OUTPUT_META;
+    return { color: '#22c55e', label: '完成' };
+  }
+  if (e && e.state === 'failed') return { color: '#ef4444', label: '失败' };
+  var m = STATE_META[e && e.state] || STATE_META.unknown;
+  return { color: m.color, label: m.label };
+}
+
+function useIsNarrow() {
+  var st = useState(function () {
+    try {
+      return typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(max-width: 720px)').matches : false;
+    } catch (e) { return false; }
+  });
+  var narrow = st[0];
+  var setNarrow = st[1];
+  useEffect(function () {
+    if (typeof window === 'undefined' || !window.matchMedia) return undefined;
+    var mq;
+    try { mq = window.matchMedia('(max-width: 720px)'); } catch (e) { return undefined; }
+    var onChange = function () { setNarrow(Boolean(mq.matches)); };
+    onChange();
+    if (mq.addEventListener) mq.addEventListener('change', onChange);
+    else if (mq.addListener) mq.addListener(onChange);
+    return function () {
+      if (mq.removeEventListener) mq.removeEventListener('change', onChange);
+      else if (mq.removeListener) mq.removeListener(onChange);
+    };
+  }, []);
+  return narrow;
+}
+
+function StatusTag(props) {
+  var color = props.color || '#9ca3af';
+  return h('span', {
+    style: {
+      display: 'inline-flex', alignItems: 'center', gap: 5,
+      padding: props.small ? '1px 8px' : '2px 9px', borderRadius: 999,
+      fontSize: props.small ? 11.5 : 12, fontWeight: 600, lineHeight: 1.45,
+      color: color, background: 'rgba(128,128,128,0.12)', border: '1px solid ' + color + '66',
+      whiteSpace: 'nowrap', flex: '0 0 auto'
+    }
+  },
+    props.dot === false ? null : h('span', { style: { width: 6, height: 6, borderRadius: 3, background: color, display: 'inline-block', flex: '0 0 auto' } }),
+    props.label
+  );
 }
 
 function CopyButton(props) {
@@ -119,566 +276,1484 @@ function CopyButton(props) {
   }
   var label = status === 'ok' ? '✓ 已复制' : status === 'err' ? '复制失败' : (props.label || '复制');
   return h('button', {
+    type: 'button',
     onClick: doCopy,
     style: { padding: '3px 10px', borderRadius: 6, border: '1px solid rgba(234,179,8,0.65)', background: 'rgba(234,179,8,0.12)', color: '#eab308', cursor: 'pointer', fontSize: 12, flex: '0 0 auto' }
   }, label);
 }
 
-// trace 三段耗时条：排队（灰）/ 派发（蓝）/ 执行（绿），按毫秒比例堆叠。
+// trace 三段耗时条：排队（灰）/ 派发（蓝）/ 执行（绿），按毫秒比例堆叠；
+// 无 trace 时用 duration_ms 画一条总耗时条。
 function TraceBar(props) {
   var t = props.trace;
-  if (!t) return null;
-  var q = Math.max(0, t.queued_ms || 0);
-  var d = Math.max(0, t.dispatch_ms || 0);
-  var e = Math.max(0, t.exec_ms || 0);
-  var sum = q + d + e;
-  var total = t.total_ms != null ? t.total_ms : sum;
-  if (sum <= 0 && !total) return null;
+  var fallback = props.durationMs;
+  var q = 0;
+  var d = 0;
+  var e = 0;
+  var total = null;
   var segs = [];
-  if (q > 0) segs.push(h('div', { key: 'q', title: '排队 ' + fmtDuration(q), style: { flex: String(q), background: '#6b7280', minWidth: 3 } }));
-  if (d > 0) segs.push(h('div', { key: 'd', title: '派发 ' + fmtDuration(d), style: { flex: String(d), background: '#3b82f6', minWidth: 3 } }));
-  if (e > 0) segs.push(h('div', { key: 'e', title: '执行 ' + fmtDuration(e), style: { flex: String(e), background: '#22c55e', minWidth: 3 } }));
-  return h('div', { style: { marginTop: 4 } },
+  if (t && typeof t === 'object') {
+    q = Math.max(0, t.queued_ms || 0);
+    d = Math.max(0, t.dispatch_ms || 0);
+    e = Math.max(0, t.exec_ms || 0);
+    var sum = q + d + e;
+    total = t.total_ms != null ? t.total_ms : sum;
+    if (q > 0) segs.push(h('div', { key: 'q', title: '排队 ' + fmtDuration(q), style: { flex: String(q), background: '#6b7280', minWidth: 3 } }));
+    if (d > 0) segs.push(h('div', { key: 'd', title: '派发 ' + fmtDuration(d), style: { flex: String(d), background: '#3b82f6', minWidth: 3 } }));
+    if (e > 0) segs.push(h('div', { key: 'e', title: '执行 ' + fmtDuration(e), style: { flex: String(e), background: '#22c55e', minWidth: 3 } }));
+  }
+  if (!segs.length) {
+    var fb = fallback != null ? fallback : total;
+    if (fb == null || !isFinite(fb) || fb < 0) return null;
+    var ft = fmtDuration(fb);
+    return h('div', { style: { marginTop: 6 } },
+      h('div', { style: { display: 'flex', height: 6, borderRadius: 3, overflow: 'hidden', background: 'rgba(128,128,128,0.15)' } },
+        fb > 0 ? h('div', { key: 'total', title: '总耗时 ' + ft, style: { flex: '1 1 auto', background: '#3b82f6', minWidth: 3 } }) : null
+      ),
+      h('div', { style: Object.assign({}, MUTED, { display: 'flex', gap: 10, marginTop: 2, flexWrap: 'wrap' }) },
+        h('span', { style: { marginLeft: 'auto' } }, '总耗时 ' + ft)
+      )
+    );
+  }
+  var totalTxt = total != null ? fmtDuration(total) : fmtDuration(q + d + e);
+  return h('div', { style: { marginTop: 6 } },
     h('div', { style: { display: 'flex', height: 6, borderRadius: 3, overflow: 'hidden', background: 'rgba(128,128,128,0.15)' } }, segs),
     h('div', { style: Object.assign({}, MUTED, { display: 'flex', gap: 10, marginTop: 2, flexWrap: 'wrap' }) },
       h('span', null, '排队 ' + fmtDuration(q)),
       h('span', null, '派发 ' + fmtDuration(d)),
       h('span', null, '执行 ' + fmtDuration(e)),
-      h('span', { style: { marginLeft: 'auto' } }, '总耗时 ' + fmtDuration(total))
+      h('span', { style: { marginLeft: 'auto' } }, '总耗时 ' + (totalTxt || '-'))
     )
   );
 }
 
-// history 最近 10 条折叠列表（宿主已截取 done|failed 并按 finished_at 倒序）。
-function HistoryList(props) {
-  var st = useState(false);
-  var open = st[0];
-  var setOpen = st[1];
-  var items = props.items || [];
-  if (!items.length) return null;
-  var rows = items.map(function (e, i) {
-    var meta = STATE_META[e.state] || STATE_META.unknown;
-    return h('div', { key: (e.run_id || 'h') + '-' + i, style: { display: 'flex', gap: 8, alignItems: 'baseline', fontSize: 12, flexWrap: 'wrap' } },
-      h('span', { style: { width: 8, height: 8, borderRadius: 4, background: meta.color, flex: '0 0 auto' } }),
-      h('span', { style: { flex: '0 0 auto' } }, ROLE_LABELS[e.role] || e.role || '?'),
-      h('span', { style: { color: meta.color, flex: '0 0 auto' } }, e.state === 'done' ? '完成' : '失败'),
-      h('span', { style: MUTED }, fmtTime(e.finished_at)),
-      e.total_ms != null ? h('span', { style: MUTED }, '历时 ' + fmtDuration(e.total_ms)) : null,
-      e.error_summary ? h('span', { style: { color: '#f87171', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 260 } }, e.error_summary) : null
-    );
-  });
-  return h('div', { style: CARD },
-    h('button', {
-      onClick: function () { setOpen(!open); },
-      style: { background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0, fontSize: 13, width: '100%', textAlign: 'left' }
-    }, (open ? '▾' : '▸') + ' 最近记录（' + items.length + ' 条，含失败）'),
-    open ? h('div', { style: { marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4 } }, rows) : null
+var CHIP = { fontFamily: 'monospace', fontSize: 11.5, padding: '1px 6px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.28)', background: 'rgba(128,128,128,0.10)' };
+
+function MetaLine(props) {
+  return h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap', marginTop: 6, fontSize: 12.5, color: MUTED.color, lineHeight: 1.55, minWidth: 0 } },
+    h('span', { style: { flex: '0 0 auto', color: MUTED.color } }, props.label),
+    h('span', { style: Object.assign({ display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap', flex: '1 1 120px', minWidth: 0, wordBreak: 'break-word', overflowWrap: 'anywhere' }, props.valueStyle || null) }, props.children)
   );
 }
 
-// ---------- v2.1 历史面板：30 天窗口 / 角色 / 关键字 / 明细展开 ----------
-// 数据源：GET api/waker-board/history?range=&role=&q=（宿主合并 status.json 内 history 与按月分片）。
-var HISTORY_RANGES = [
-  { id: 'today', label: '今天' },
-  { id: '7d', label: '7 天' },
-  { id: '30d', label: '30 天' }
-];
+// 最新派单卡：六态/降级标签、标题、时间、催办+复制、错误、耗时条、派单号、产物、摘要。
+function LatestCard(props) {
+  var w = props.w;
+  var snapExists = Boolean(props.snapExists);
+  var forceOffline = Boolean(props.forceOffline);
+  var kickerStyle = { fontSize: 12, fontWeight: 600, color: MUTED.color, letterSpacing: '0.03em' };
+  if (!w) {
+    return h('div', { style: CARD },
+      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+        h('span', { style: kickerStyle }, '最新派单')
+      ),
+      h('div', { style: Object.assign({}, MUTED, { marginTop: 10, fontSize: 13 }) }, snapExists ? 'status.json 无 wakers 行' : '等待首轮拉取…')
+    );
+  }
+  var info = wakerDisplayInfo(w, forceOffline);
+  var runState = info.runState;
+  var meta = info.shownMeta;
+  var flags = Array.isArray(w.flags) ? w.flags : [];
+  var waiting = runState === 'waiting_human';
+  var needYou = waiting || flags.indexOf('need_you') >= 0;
+  var longRunning = flags.indexOf('running_long') >= 0;
+  var accent = (needYou || longRunning) && !info.offline;
+  var border = accent ? '1px solid rgba(234,179,8,0.65)' : CARD.border;
+  var startedAt = safePick(w, 'started_at');
+  var finishedAt = safePick(w, 'finished_at');
+  var dur = safePick(w, 'duration_ms');
+  if (dur == null && startedAt && finishedAt) {
+    var t1 = new Date(startedAt).getTime();
+    var t2 = new Date(finishedAt).getTime();
+    if (!isNaN(t1) && !isNaN(t2) && t2 >= t1) dur = t2 - t1;
+  }
+  var trace = safePick(w, 'trace');
+  var arts = info.arts;
+  var sessionTitle = safePick(w, 'session_title');
+  var summary = info.summary;
+  var errorSummary = safePick(w, 'error_summary');
+  var urgeText = w.urge_text || safePick(w, 'urge_text');
+  var dispatch = w.dispatch && typeof w.dispatch === 'object' ? w.dispatch : null;
+  var runId = w.run_id || safePick(w, 'run_id');
+  var roleLabel = roleLabelOf(w.role);
+  var elapsed = runState === 'running' ? elapsedMin(startedAt) : null;
+
+  var top = h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+    h('span', { style: kickerStyle }, '最新派单'),
+    h(StatusTag, { color: meta.color, label: meta.label })
+  );
+  if (runState === 'never') {
+    return h('div', { style: Object.assign({}, CARD, { border: border, opacity: 0.6 }) },
+      top,
+      h('div', { style: Object.assign({}, MUTED, { marginTop: 10, fontSize: 13.5 }) }, '该 Waker 暂无运行记录')
+    );
+  }
+
+  var timeText;
+  if (startedAt) {
+    timeText = fmtTime(startedAt) + ' → ' + (finishedAt ? fmtTime(finishedAt) : ('进行中' + (elapsed !== null ? ' (' + elapsed + ' 分钟)' : '')));
+  } else if (finishedAt) {
+    timeText = '完成于 ' + fmtTime(finishedAt);
+  } else {
+    timeText = '-';
+  }
+
+  var waitBox = (needYou && !info.offline)
+    ? h('div', { style: { marginTop: 8, background: 'rgba(234,179,8,0.10)', border: '1px solid rgba(234,179,8,0.45)', borderRadius: 8, padding: '7px 9px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+        h('span', { style: { color: '#eab308', fontSize: 13 } }, w.waiting_min != null ? '已等待 ' + w.waiting_min + ' 分钟' : '等待人工确认中'),
+        h(CopyButton, { text: urgeText || ('请尽快确认 ' + roleLabel + ' 的待办。'), label: '复制催办文案' })
+      )
+    : null;
+
+  var errorBox = errorSummary
+    ? h('div', { style: { marginTop: 8, background: 'rgba(239,68,68,0.10)', border: '1px solid rgba(239,68,68,0.35)', borderRadius: 8, padding: '7px 9px', color: '#f87171', fontSize: 12.5, wordBreak: 'break-word', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' } }, '错误：' + String(errorSummary))
+    : null;
+
+  var dispNodes = [];
+  if (dispatch) {
+    if (dispatch.invocation_id) dispNodes.push(h('code', { key: 'inv', style: CHIP }, 'inv ' + String(dispatch.invocation_id).slice(0, 8)));
+    if (dispatch.at) dispNodes.push(h('span', { key: 'at' }, '派单于 ' + fmtTime(dispatch.at)));
+    if (dispatch.session_key) dispNodes.push(h('code', { key: 'sk', style: Object.assign({}, CHIP, { whiteSpace: 'normal', wordBreak: 'break-all' }) }, String(dispatch.session_key)));
+    if (!dispNodes.length) dispNodes.push(h('span', { key: 'none' }, '-'));
+  } else {
+    dispNodes.push(h('span', { key: 'none' }, '-'));
+  }
+
+  var artNodes = arts.length
+    ? arts.map(function (a, i) {
+        return h('code', { key: 'a' + i, style: Object.assign({}, CHIP, { whiteSpace: 'normal', wordBreak: 'break-all', textAlign: 'left' }) }, a);
+      })
+    : [h('span', { key: 'none', style: { color: MUTED.color } }, '无产物')];
+
+  return h('div', { style: Object.assign({}, CARD, { border: border, opacity: info.offline ? 0.55 : 1 }) },
+    top,
+    h('div', { style: { marginTop: 8, fontSize: 15, fontWeight: 600, lineHeight: 1.5, wordBreak: 'break-word', overflowWrap: 'anywhere' } }, sessionTitle || '（无标题）'),
+    h(MetaLine, { label: '时间' },
+      timeText + (dur != null ? ' · 耗时 ' + fmtDuration(dur) : '')
+    ),
+    info.offline
+      ? h('div', { style: { marginTop: 6, fontSize: 12, color: '#f87171' } }, '数据陈旧：导出器离线，以下为最后一次采集结果')
+      : null,
+    waitBox,
+    errorBox,
+    h(TraceBar, { trace: trace, durationMs: dur, state: runState }),
+    h(MetaLine, { label: '派单号' }, h('code', { style: CHIP }, runId ? String(runId) : '-')),
+    h(MetaLine, { label: '派单' }, dispNodes),
+    h(MetaLine, { label: '产物' }, artNodes),
+    h(MetaLine, { label: '摘要' },
+      summary ? String(summary) : (info.offline ? '-' : 'B机不可提供')
+    )
+  );
+}
+
+function ConnCard(props) {
+  var ex = props.exporter || {};
+  var online = Boolean(ex.online);
+  var rows = [];
+  rows.push({ k: '导出器', v: online ? h('span', { style: { color: '#22c55e', fontWeight: 600 } }, '在线') : h('span', { style: { color: '#9ca3af', fontWeight: 600 } }, '离线') });
+  rows.push({ k: '最近检查', v: props.fetchedAt ? fmtTime(props.fetchedAt) : '-' });
+  rows.push({ k: '最近成功', v: fmtTime(ex.last_ok_at) });
+  rows.push({ k: '心跳', v: online ? (ex.age_s != null ? ex.age_s + 's 前' : '-') : (ex.age_s != null ? ex.age_s + 's 未心跳' : '无心跳记录') });
+  if (ex.last_error) rows.push({ k: '最后错误', v: h('span', { style: { color: '#f87171' } }, String(ex.last_error)) });
+  rows.push({ k: '主机', v: ex.host || '-' });
+  rows.push({ k: '版本 / CLI', v: (ex.version ? 'v' + ex.version : '-') + ' · ' + (ex.cli || '-') });
+  rows.push({ k: '数据通道', v: props.channelText || '-' });
+  return h('div', { style: CARD },
+    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 } },
+      h('span', { style: { fontSize: 12, fontWeight: 600, color: MUTED.color, letterSpacing: '0.03em' } }, '连接状态'),
+      h('button', {
+        type: 'button',
+        onClick: props.onOpenSettings,
+        'aria-label': '打开看板设置',
+        style: { display: 'inline-flex', alignItems: 'center', gap: 5, padding: '4px 10px', borderRadius: 8, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12.5, fontFamily: 'inherit' }
+      }, '⚙ 设置')
+    ),
+    rows.map(function (r, i) {
+      return h('div', { key: r.k, style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10, padding: '5px 0', borderBottom: i < rows.length - 1 ? '1px dashed rgba(128,128,128,0.22)' : 'none', fontSize: 12.5, lineHeight: 1.5, minWidth: 0 } },
+        h('span', { style: { color: MUTED.color, flex: '0 0 auto', whiteSpace: 'nowrap' } }, r.k),
+        h('span', { style: { textAlign: 'right', minWidth: 0, wordBreak: 'break-word', overflowWrap: 'anywhere' } }, r.v)
+      );
+    })
+  );
+}
+
+function WakerItem(props) {
+  var w = props.w || {};
+  var info = wakerDisplayInfo(w, props.forceOffline);
+  var role = w.role || '';
+  var label = roleLabelOf(role);
+  var last = safePick(w, 'finished_at') || safePick(w, 'started_at') || null;
+  var when = fmtSideWhen(last);
+  var sel = Boolean(props.selected);
+  var dim = info.offline || info.runState === 'never';
+  var strip = Boolean(props.strip);
+  var avatarSize = strip ? 24 : 28;
+  return h('button', {
+    type: 'button',
+    onClick: function () { if (props.onSelect) props.onSelect(role); },
+    'aria-pressed': sel ? 'true' : 'false',
+    title: label + ' · ' + info.shortLabel + (when ? ' · ' + when : ''),
+    style: {
+      display: 'flex', alignItems: 'center', gap: strip ? 7 : 9,
+      padding: strip ? '6px 9px' : '8px 9px',
+      borderRadius: 8,
+      border: 'none',
+      borderLeft: '3px solid ' + (sel ? '#3b82f6' : 'transparent'),
+      background: sel ? 'rgba(59,130,246,0.10)' : 'transparent',
+      color: 'inherit', cursor: 'pointer', textAlign: 'left',
+      flex: strip ? '0 0 auto' : '1 1 auto',
+      width: strip ? 'auto' : '100%',
+      boxSizing: 'border-box',
+      opacity: dim ? 0.6 : 1,
+      fontFamily: 'inherit'
+    }
+  },
+    h('span', { style: { flex: '0 0 auto', width: avatarSize, height: avatarSize, borderRadius: '50%', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: strip ? 11 : 12, fontWeight: 700, color: '#3b82f6', background: 'rgba(59,130,246,0.12)', border: '1px solid rgba(59,130,246,0.3)' } }, roleAvatarOf(role)),
+    h('span', { style: { flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 } },
+      h('span', { style: { fontSize: strip ? 13 : 13.5, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' } }, label),
+      h('span', { style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 11.5, color: MUTED.color, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 } },
+        h('span', { style: { width: 7, height: 7, borderRadius: 4, background: info.shownMeta.color, display: 'inline-block', flex: '0 0 auto' } }),
+        h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, info.shortLabel + (when ? ' · ' + when : ''))
+      )
+    )
+  );
+}
+
+function WakerSidebar(props) {
+  var wakers = props.wakers || [];
+  var snap = props.snap;
+  var schemaText = snap && snap.schemaVersion != null ? 'v' + snap.schemaVersion : '-';
+  return h('aside', { 'aria-label': 'Waker 列表', style: { flex: '0 0 240px', width: 240, minWidth: 0, boxSizing: 'border-box', borderRight: '1px solid rgba(128,128,128,0.22)', display: 'flex', flexDirection: 'column' } },
+    h('div', { style: { padding: '14px 14px 6px', fontSize: 12.5, fontWeight: 700, letterSpacing: '0.04em', color: MUTED.color } }, 'Waker 派单看板'),
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4, padding: '4px 8px 10px' } },
+      wakers.length
+        ? wakers.map(function (w, i) {
+            return h(WakerItem, { key: (w && w.role) || ('w' + i), w: w, strip: false, selected: props.selectedRole === (w && w.role), forceOffline: props.forceOffline, onSelect: props.onSelect });
+          })
+        : h('div', { style: Object.assign({}, MUTED, { padding: '6px 6px' }) }, 'status.json 无 wakers 行')
+    ),
+    h('div', { style: { marginTop: 'auto', padding: '10px 14px', borderTop: '1px solid rgba(128,128,128,0.18)', display: 'flex', flexDirection: 'column', gap: 2, fontSize: 11.5, color: MUTED.color } },
+      h('span', null, '最近检查 ' + (props.fetchedAt ? fmtTime(props.fetchedAt) : '-')),
+      h('span', null, '契约 ' + schemaText)
+    )
+  );
+}
+
+function WakerStrip(props) {
+  var wakers = props.wakers || [];
+  return h('div', { 'aria-label': 'Waker 列表', style: { display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', overflowY: 'hidden', padding: '8px 10px', borderBottom: '1px solid rgba(128,128,128,0.22)', boxSizing: 'border-box', width: '100%', WebkitOverflowScrolling: 'touch' } },
+    wakers.length
+      ? wakers.map(function (w, i) {
+          return h(WakerItem, { key: (w && w.role) || ('w' + i), w: w, strip: true, selected: props.selectedRole === (w && w.role), forceOffline: props.forceOffline, onSelect: props.onSelect });
+        })
+      : h('span', { style: Object.assign({}, MUTED, { whiteSpace: 'nowrap', padding: '2px 4px' }) }, 'status.json 无 wakers 行')
+  );
+}
+
+function BoardFoot(props) {
+  var snap = props.snap;
+  var account = snap && snap.account ? snap.account : null;
+  var credits = account && account.credits != null ? String(account.credits) : (account ? '未知' : '-');
+  var source = account ? (account.source === 'official' ? '官方接口' : '不可用（个人版接口未落地）') : '-';
+  var schema = snap && snap.schemaVersion != null ? 'v' + snap.schemaVersion : '-';
+  var viewTime = '-';
+  if (props.viewT) {
+    try { viewTime = new Date(props.viewT).toLocaleTimeString(); } catch (e) { viewTime = '-'; }
+  }
+  var texts = [
+    '本视图取回于 ' + viewTime,
+    '宿主轮询于 ' + (props.fetchedAt ? fmtTime(props.fetchedAt) : '-'),
+    '契约 ' + schema,
+    '额度: ' + credits + ' · 来源: ' + source
+  ];
+  return h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px 14px', flexWrap: 'wrap', fontSize: 12, color: MUTED.color, padding: '2px 2px 0' } },
+    texts.map(function (txt, i) { return h('span', { key: String(i) }, txt); })
+  );
+}
+
+function SidebarLoading(props) {
+  if (props.narrow) {
+    return h('div', { style: { padding: '10px 12px', borderBottom: '1px solid rgba(128,128,128,0.22)' } }, h('span', { style: MUTED }, '加载中…'));
+  }
+  return h('aside', { 'aria-label': 'Waker 列表（加载中）', style: { flex: '0 0 240px', width: 240, boxSizing: 'border-box', borderRight: '1px solid rgba(128,128,128,0.22)', padding: '14px 14px' } },
+    h('div', { style: { fontSize: 12.5, fontWeight: 700, letterSpacing: '0.04em', color: MUTED.color } }, 'Waker 派单看板'),
+    h('div', { style: Object.assign({}, MUTED, { marginTop: 10 }) }, '加载中…')
+  );
+}
+
+function histRowKey(e, i) {
+  if (e && e.run_id) return String(e.run_id);
+  return ((e && e.role) || 'h') + '@' + ((e && e.finished_at) || String(i));
+}
+
+function HistDetailRow(props) {
+  return h('div', { style: { display: 'flex', gap: 10, lineHeight: 1.55, minWidth: 0, alignItems: 'baseline' } },
+    h('span', { style: { flex: '0 0 56px', color: MUTED.color } }, props.k),
+    h('span', { style: { flex: '1 1 auto', minWidth: 0, wordBreak: 'break-word', overflowWrap: 'anywhere' } }, props.children)
+  );
+}
 
 function HistoryRow(props) {
-  var e = props.e;
-  var open = props.open;
-  var onToggle = props.onToggle;
-  var meta = STATE_META[e.state] || STATE_META.unknown;
-  var title = e.session_title || e.run_id || '(无标题)';
-  var arts = e.artifacts && e.artifacts.length ? e.artifacts : [];
-  return h('div', { style: { borderBottom: '1px solid rgba(128,128,128,0.18)', padding: '4px 0' } },
-    h('div', {
-      style: { display: 'flex', gap: 8, alignItems: 'baseline', fontSize: 12, flexWrap: 'wrap', cursor: 'pointer' },
-      onClick: onToggle
+  var e = props.e || {};
+  var open = Boolean(props.open);
+  var narrow = Boolean(props.narrow);
+  var status = historyStatus(e);
+  var arts = normArtifacts(e.artifacts);
+  var title = e.session_title || e.run_id || '（无标题）';
+  var timeLabel = e.finished_at ? fmtDateShort(e.finished_at) : '完成时间 -';
+  var durLabel = e.total_ms != null ? (fmtDuration(e.total_ms) || '-') : '-';
+  var metaParts = [timeLabel, durLabel];
+  if (e.state === 'done') {
+    metaParts.push(arts.length ? '产物 ' + arts.length : '无产物');
+  } else if (e.error_summary) {
+    metaParts.push(String(e.error_summary));
+  }
+  var metaText = metaParts.join(' · ');
+  var metaStyle = narrow
+    ? { flex: '1 1 100%', minWidth: 0, paddingLeft: 20, fontSize: 12, color: MUTED.color, whiteSpace: 'normal', wordBreak: 'break-word', overflowWrap: 'anywhere', lineHeight: 1.5 }
+    : { flex: '0 1 auto', maxWidth: '50%', minWidth: 0, fontSize: 12, color: MUTED.color, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' };
+
+  var detail = null;
+  if (open) {
+    var artList = arts.length
+      ? h('ul', { style: { margin: 0, paddingLeft: 16 } },
+          arts.map(function (a, i) {
+            return h('li', { key: 'a' + i, style: { marginBottom: 2, wordBreak: 'break-all', overflowWrap: 'anywhere' } }, a);
+          })
+        )
+      : '无产物';
+    var errNode = null;
+    if (e.error_summary) {
+      errNode = h('pre', { style: { margin: 0, padding: '6px 8px', borderRadius: 6, background: 'rgba(239,68,68,0.10)', border: '1px solid rgba(239,68,68,0.3)', color: '#f87171', fontFamily: 'monospace', fontSize: 12, whiteSpace: 'pre-wrap', wordBreak: 'break-word', overflowWrap: 'anywhere', maxWidth: '100%' } }, String(e.error_summary));
+    } else if (e.state === 'failed') {
+      errNode = '无错误信息';
+    }
+    detail = h('div', { style: { borderTop: '1px dashed rgba(128,128,128,0.25)', padding: narrow ? '9px 10px 10px 12px' : '9px 12px 10px 28px', display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5 } },
+      h(HistDetailRow, { k: 'run_id' }, h('span', { style: { fontFamily: 'monospace', wordBreak: 'break-all' } }, e.run_id || '-')),
+      h(HistDetailRow, { k: '完整标题' }, title),
+      e.started_at ? h(HistDetailRow, { k: '开始时间' }, fmtFullDateTime(e.started_at)) : null,
+      h(HistDetailRow, { k: '完成时间' }, fmtFullDateTime(e.finished_at)),
+      h(HistDetailRow, { k: '耗时' }, e.total_ms != null ? (fmtDuration(e.total_ms) + '（' + Math.round(e.total_ms / 1000) + ' 秒）') : '-'),
+      h(HistDetailRow, { k: '状态' }, h('span', { style: { color: status.color, fontWeight: 600 } }, status.label)),
+      h(HistDetailRow, { k: '产物' }, artList),
+      errNode !== null ? h(HistDetailRow, { k: '错误' }, errNode) : null
+    );
+  }
+
+  return h('div', { style: { border: '1px solid ' + (open ? 'rgba(59,130,246,0.45)' : 'rgba(128,128,128,0.22)'), borderRadius: 10, overflow: 'hidden', background: 'rgba(128,128,128,0.04)', minWidth: 0 } },
+    h('button', {
+      type: 'button',
+      onClick: props.onToggle,
+      'aria-expanded': open ? 'true' : 'false',
+      style: { width: '100%', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', rowGap: 4, padding: '8px 10px', border: 'none', background: 'transparent', color: 'inherit', textAlign: 'left', cursor: 'pointer', fontSize: 13, lineHeight: 1.5, boxSizing: 'border-box', fontFamily: 'inherit', minWidth: 0 }
     },
-      h('span', { style: { width: 8, height: 8, borderRadius: 4, background: meta.color, flex: '0 0 auto' } }),
-      h('span', { style: { flex: '0 0 auto', color: MUTED.color } }, fmtTime(e.finished_at)),
-      h('span', { style: { flex: '0 0 auto' } }, ROLE_LABELS[e.role] || e.role || '?'),
-      h('span', { style: { color: meta.color, flex: '0 0 auto' } }, e.state === 'done' ? '完成' : '失败'),
-      h('span', { style: { flex: '1 1 160px', minWidth: 80, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, title),
-      e.total_ms != null ? h('span', { style: MUTED }, fmtDuration(e.total_ms)) : null,
-      arts.length ? h('span', { style: MUTED }, '产物 ' + arts.length) : null,
-      h('span', { style: MUTED }, open ? '▾' : '▸')
+      h('span', { style: { flex: '0 0 auto', color: MUTED.color, fontSize: 11 } }, open ? '▾' : '▸'),
+      h(StatusTag, { color: status.color, label: status.label, small: true }),
+      h('span', { style: { flex: '1 1 180px', minWidth: 0, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, title),
+      h('span', { style: metaStyle }, metaText)
     ),
-    open ? h('div', { style: { marginTop: 4, paddingLeft: 16, fontSize: 12, display: 'flex', flexDirection: 'column', gap: 3 } },
-      h('div', { style: MUTED }, 'run_id: ' + (e.run_id || '-')),
-      arts.length ? h('div', { style: MUTED }, '产物: ' + arts.join('、')) : null,
-      e.error_summary ? h('div', { style: { color: '#f87171', whiteSpace: 'pre-wrap', wordBreak: 'break-all' } }, e.error_summary) : null
-    ) : null
+    detail
   );
 }
 
-function HistoryPanel(props) {
-  var stOpen = useState(false); var open = stOpen[0]; var setOpen = stOpen[1];
-  var stRange = useState(props && props.range ? props.range : '30d'); var range = stRange[0]; var setRange = stRange[1];
-  var stRole = useState(''); var role = stRole[0]; var setRole = stRole[1];
-  var stQ = useState(''); var q = stQ[0]; var setQ = stQ[1];
-  var stData = useState(null); var data = stData[0]; var setData = stData[1];
-  var stLoad = useState(false); var loading = stLoad[0]; var setLoading = stLoad[1];
-  var stErr = useState(null); var error = stErr[0]; var setErr = stErr[1];
-  var stExp = useState(null); var exp = stExp[0]; var setExp = stExp[1];
+// 按 Waker 的历史区：时间档默认 7 天、关键字 300ms 防抖、20 条分批、无角色下拉。
+function HistorySection(props) {
+  var role = props.role || '';
+  var roleLabel = props.roleLabel || '-';
+  var reloadSeq = props.reloadSeq || 0;
+  var narrow = Boolean(props.narrow);
 
-  var load = useCallback(function (r, ro, kw) {
-    setLoading(true);
-    setErr(null);
-    fetch(API_BASE + 'history?range=' + encodeURIComponent(r) + '&role=' + encodeURIComponent(ro) + '&q=' + encodeURIComponent(kw), { cache: 'no-store' })
-      .then(function (res) { return res.json(); })
-      .then(function (v) { setData(v); setLoading(false); })
-      .catch(function (e) { setErr(String((e && e.message) || e)); setLoading(false); });
-  }, []);
+  var stRange = useState('7d');
+  var range = stRange[0];
+  var setRange = stRange[1];
+  var stQ = useState('');
+  var q = stQ[0];
+  var setQ = stQ[1];
+  var stQuery = useState('');
+  var query = stQuery[0];
+  var setQuery = stQuery[1];
+  var stData = useState(null);
+  var data = stData[0];
+  var setData = stData[1];
+  var stErr = useState(null);
+  var error = stErr[0];
+  var setError = stErr[1];
+  var stLoading = useState(false);
+  var loading = stLoading[0];
+  var setLoading = stLoading[1];
+  var stVisible = useState(HISTORY_PAGE_SIZE);
+  var visibleCount = stVisible[0];
+  var setVisibleCount = stVisible[1];
+  var stExpanded = useState(null);
+  var expandedKey = stExpanded[0];
+  var setExpandedKey = stExpanded[1];
+  var stTick = useState(0);
+  var retryTick = stTick[0];
+  var setRetryTick = stTick[1];
+  var reqRef = useRef(0);
+  var inputRef = useRef(null);
 
   useEffect(function () {
-    if (!open) return;
-    var h = setTimeout(function () { load(range, role, q); }, 250);
-    return function () { clearTimeout(h); };
-  }, [open, range, role, q, load]);
+    var timer = setTimeout(function () { setQuery(q.trim()); }, 300);
+    return function () { clearTimeout(timer); };
+  }, [q]);
 
-  var items = (data && data.items) || [];
-  var summary = (data && data.summary) || { total: 0, by_state: {} };
-  var slices = (data && data.slices) || { loaded: [], missing: [] };
-  var doneN = summary.by_state.done || 0;
-  var failN = summary.by_state.failed || 0;
-
-  var rangeButtons = HISTORY_RANGES.map(function (r) {
-    var active = r.id === range;
-    return h('button', {
-      key: r.id,
-      style: Object.assign({}, BTN_SMALL, active ? { background: '#3b82f6', color: '#fff', border: 'none' } : null),
-      onClick: function () { setRange(r.id); }
-    }, r.label);
-  });
-
-  var roleSel = h('select', {
-    value: role,
-    style: { padding: '4px 6px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', fontSize: 12 },
-    onChange: function (ev) { setRole(ev.target.value); }
-  },
-    h('option', { value: '' }, '全部角色'),
-    h('option', { value: 'product' }, '产品顾问'),
-    h('option', { value: 'frontend' }, '前端'),
-    h('option', { value: 'backend' }, '后端'),
-    h('option', { value: 'qa' }, '测试')
-  );
-
-  var rows = items.map(function (e) {
-    var key = e.run_id || (e.role + '@' + e.finished_at);
-    return h(HistoryRow, { key: key, e: e, open: exp === key, onToggle: function () { setExp(exp === key ? null : key); } });
-  });
-
-  return h('div', { style: CARD },
-    h('button', {
-      onClick: function () { setOpen(!open); },
-      style: { background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0, fontSize: 13, width: '100%', textAlign: 'left' }
-    }, (open ? '▾' : '▸') + ' 历史记录' + (data ? '（' + summary.total + ' 条 · 完成 ' + doneN + ' / 失败 ' + failN + '）' : '')),
-    open ? h('div', { style: { marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 } },
-      h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
-        rangeButtons,
-        roleSel,
-        h('input', {
-          value: q,
-          placeholder: '搜标题 / 产物 / run_id',
-          style: Object.assign({}, INPUT, { flex: '1 1 160px', width: 'auto', fontSize: 12 }),
-          onChange: function (ev) { setQ(ev.target.value); }
-        }),
-        h('button', { style: BTN_SMALL, onClick: function () { load(range, role, q); } }, loading ? '加载中…' : '刷新'),
-        data ? h('span', { style: Object.assign({}, MUTED, { fontSize: 11 }) }, items.length + ' 条') : null
-      ),
-      error ? h('div', { style: { color: '#f87171', fontSize: 12 } }, '加载失败: ' + error) : null,
-      data && data.ok === false ? h('div', { style: { color: '#f87171', fontSize: 12 } }, '取数失败: ' + (data.error || '-')) : null,
-      data && slices.missing && slices.missing.length ? h('div', { style: Object.assign({}, MUTED, { fontSize: 11 }) }, '分片缺失: ' + slices.missing.join('；')) : null,
-      data && slices.loaded && slices.loaded.length ? h('div', { style: Object.assign({}, MUTED, { fontSize: 11 }) }, '已加载分片: ' + slices.loaded.join('、')) : null,
-      !loading && !items.length ? h('div', { style: MUTED }, data ? '这个范围内没有记录' : '展开后自动加载') : null,
-      rows.length ? h('div', { style: HISTORY_SCROLL }, rows) : null
-    ) : null
-  );
-}
-
-function WakerCard(w) {
-  var stateKey = w.display || w.state || 'unknown';
-  var meta = STATE_META[stateKey] || STATE_META.unknown;
-  var offline = stateKey === 'exporter_offline';
-  var needYou = w.flags && w.flags.indexOf('need_you') >= 0;
-  var longRunning = w.flags && w.flags.indexOf('running_long') >= 0;
-  var border = needYou || longRunning ? '1px solid rgba(234,179,8,0.65)' : CARD.border;
-  var startedAt = pick(w, 'started_at');
-  var finishedAt = pick(w, 'finished_at');
-  var dur = pick(w, 'duration_ms') || (startedAt && finishedAt ? new Date(finishedAt) - new Date(startedAt) : null);
-  var arts = pick(w, 'artifacts');
-  var artText = null;
-  if (Array.isArray(arts) && arts.length) artText = arts.map(function (a) { return a && a.path ? a.path : String(a); }).join('  ');
-  else if (typeof arts === 'string' && arts) artText = arts;
-  var sessionTitle = pick(w, 'session_title');
-  var summary = pick(w, 'summary');
-  var runState = w.state;
-  // G2 探针实验结论（B 机 2026-12-10）：被拒绝的 run 终态同样是 success，
-  // 且无产物、无摘要——纯绿"已完成"会误导，降级为灰色"完成（无产物）"。
-  var noOutput = runState === 'done' && !artText && !summary;
-  var shownMeta = noOutput ? { color: '#9ca3af', label: '完成（无产物）' } : meta;
-  var elapsed = runState === 'running' ? elapsedMin(startedAt) : null;
-  return h('div', { key: w.role || 'waker', style: Object.assign({}, CARD, { border: border, opacity: offline || runState === 'never' ? 0.5 : 1 }) },
-    h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-      h('span', { style: { width: 10, height: 10, borderRadius: 5, background: shownMeta.color, display: 'inline-block', flex: '0 0 auto' } }),
-      h('b', null, ROLE_LABELS[w.role] || w.role),
-      h('span', { style: { color: shownMeta.color, fontSize: 13 } }, shownMeta.label),
-      dur ? h('span', { style: MUTED }, '历时 ' + fmtDuration(dur)) : null,
-      w.dispatch && w.dispatch.session_key ? h('span', { style: Object.assign({}, MUTED, { marginLeft: 'auto', fontFamily: 'monospace' }) }, w.dispatch.session_key) : null
-    ),
-    sessionTitle ? h('div', { style: Object.assign({}, MUTED, { marginTop: 3 }) }, sessionTitle) : null,
-    needYou ? h('div', { style: { marginTop: 6, background: 'rgba(234,179,8,0.10)', border: '1px solid rgba(234,179,8,0.45)', borderRadius: 6, padding: '6px 8px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-      h('span', { style: { color: '#eab308', fontSize: 13 } }, w.waiting_min != null ? '已等待 ' + w.waiting_min + ' 分钟' : '等待人工确认中'),
-      h(CopyButton, { text: w.urge_text || ('请尽快确认 ' + (ROLE_LABELS[w.role] || w.role) + ' 的待办。'), label: '复制催办文案' })
-    ) : null,
-    w.error_summary ? h('div', { style: { marginTop: 4, color: '#f87171', fontSize: 12, wordBreak: 'break-word' } }, '错误：' + w.error_summary) : null,
-    h(TraceBar, { trace: w.trace }),
-    startedAt ? h('div', { style: Object.assign({}, MUTED, { marginTop: 2 }) },
-      fmtTime(startedAt) + ' → ' + (finishedAt ? fmtTime(finishedAt) : '进行中' + (elapsed !== null ? ' (' + elapsed + ' 分钟)' : ''))
-    ) : null,
-    w.dispatch && w.dispatch.invocation_id ? h('div', { style: Object.assign({}, MUTED, { fontFamily: 'monospace', marginTop: 2 }) },
-      'inv ' + String(w.dispatch.invocation_id).slice(0, 8) + (w.dispatch.at ? '  派单 ' + fmtTime(w.dispatch.at) : '')
-    ) : null,
-    artText ? h('div', { style: Object.assign({}, MUTED, { marginTop: 2, wordBreak: 'break-all' }) }, '产物: ' + artText) : null,
-    runState !== 'never' && !summary && !offline ? h('div', { style: Object.assign({}, MUTED, { marginTop: 2 }) }, '摘要: B机不可提供') : null
-  );
-}
-
-// 首绑向导：config 缺失或 incomplete 时展示；第 ⑤ 步「完成并校验」存配置 + 跑一次取数校验。
-// 第 ③ 步展示宿主生成的写配置口令（X-Waker-Board-Token），提交 config 时随请求头携带。
-function Wizard(props) {
-  var init = props.initial || {};
-  var s1 = useState(1);
-  var step = s1[0];
-  var setStep = s1[1];
-  var s2 = useState({
-    form: init.form || 'dual',
-    channel: init.channel || 'github',
-    owner: init.owner || '',
-    repo: init.repo || '',
-    path: init.path || 'status.json',
-    ref: init.ref || 'main',
-    tokenFile: init.tokenFile || '',
-    filePath: init.filePath || '',
-    outputDir: init.outputDir || ''
-  });
-  var form = s2[0];
-  var setForm = s2[1];
-  var s3 = useState(null);
-  var result = s3[0];
-  var setResult = s3[1];
-  var s4 = useState(false);
-  var busy = s4[0];
-  var setBusy = s4[1];
-
-  function set(key, value) {
-    var next = Object.assign({}, form);
-    next[key] = value;
-    setForm(next);
-  }
-
-  function stepValid(s) {
-    if (s === 2) {
-      if (form.channel === 'local-file') return true;
-      return form.owner.trim().length > 0 && form.repo.trim().length > 0 && (form.path || '').trim().length > 0;
+  useEffect(function () {
+    if (!role) {
+      reqRef.current += 1;
+      setData(null);
+      setError(null);
+      setLoading(false);
+      return;
     }
-    if (s === 3) {
-      if (form.channel === 'local-file') return form.filePath.trim().length > 0;
-      return form.tokenFile.trim().length > 0;
-    }
-    return true;
-  }
-
-  function saveAndVerify() {
-    setBusy(true);
-    setResult(null);
-    var payload = {
-      channel: form.channel,
-      owner: form.owner.trim(),
-      repo: form.repo.trim(),
-      path: (form.path || 'status.json').trim(),
-      ref: (form.ref || 'main').trim(),
-      tokenFile: form.tokenFile.trim(),
-      filePath: form.filePath.trim(),
-      outputDir: form.outputDir.trim(),
-      form: form.form,
-      pollMs: 30000
-    };
-    fetch(API_BASE + 'config', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-waker-board-token': init.token || '' },
-      body: JSON.stringify(payload)
-    })
-      .then(function (r) { return r.json(); })
-      .then(function (j) {
-        if (!j.ok) throw new Error(j.error || '保存配置失败');
-        return fetch(API_BASE + 'verify', { method: 'POST' }).then(function (r) { return r.json(); });
+    var id = reqRef.current + 1;
+    reqRef.current = id;
+    setLoading(true);
+    setError(null);
+    var url = API_BASE + 'history?range=' + encodeURIComponent(range) + '&role=' + encodeURIComponent(role) + '&q=' + encodeURIComponent(query) + '&limit=' + HISTORY_LIMIT;
+    fetch(url, { cache: 'no-store' })
+      .then(function (r) {
+        return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; });
       })
-      .then(function (v) {
-        setResult(v);
-        if (v.ok && props.onDone) props.onDone();
+      .then(function (j) {
+        if (id !== reqRef.current) return;
+        if (!j || j.ok === false) {
+          setData(null);
+          setError(j && j.error ? String(j.error) : '取数失败');
+          setLoading(false);
+          return;
+        }
+        setData(j);
+        setLoading(false);
       })
       .catch(function (e) {
-        setResult({ ok: false, errors: [String((e && e.message) || e)] });
-      })
-      .finally(function () { setBusy(false); });
+        if (id !== reqRef.current) return;
+        setData(null);
+        setError(String((e && e.message) || e));
+        setLoading(false);
+      });
+  }, [role, range, query, retryTick, reloadSeq]);
+
+  useEffect(function () {
+    setVisibleCount(HISTORY_PAGE_SIZE);
+    setExpandedKey(null);
+  }, [role, range, query]);
+
+  function clearKeyword(focus) {
+    setQ('');
+    setQuery('');
+    if (focus && inputRef.current) {
+      try { inputRef.current.focus(); } catch (e) {}
+    }
   }
 
-  function textInput(value, onChange, placeholder, mono) {
-    return h('input', {
-      value: value || '',
-      placeholder: placeholder || '',
-      onChange: function (e) { onChange(e.target.value); },
-      style: mono ? INPUT_MONO : INPUT
-    });
+  var items = data && Array.isArray(data.items) ? data.items : [];
+  var sm = data && data.summary ? data.summary : null;
+  var totalN = 0;
+  var doneN = 0;
+  var failN = 0;
+  if (sm && typeof sm.total === 'number') {
+    totalN = sm.total;
+    doneN = sm.by_state && typeof sm.by_state.done === 'number' ? sm.by_state.done : 0;
+    failN = sm.by_state && typeof sm.by_state.failed === 'number' ? sm.by_state.failed : 0;
+  } else if (data) {
+    totalN = items.length;
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && items[i].state === 'done') doneN += 1;
+      else if (items[i] && items[i].state === 'failed') failN += 1;
+    }
   }
+  var slices = data && data.slices ? data.slices : null;
+  var missing = slices && Array.isArray(slices.missing) ? slices.missing : [];
+  var loadedSlices = slices && Array.isArray(slices.loaded) ? slices.loaded : [];
 
-  function field(labelText, inputEl, hint) {
-    return h('label', { style: { display: 'block', marginTop: 8 } },
-      h('div', { style: { fontSize: 13, marginBottom: 3 } }, labelText),
-      inputEl,
-      hint ? h('div', { style: MUTED }, hint) : null
-    );
-  }
+  var countText;
+  if (!role) countText = '';
+  else if (error) countText = '加载失败';
+  else if (!data) countText = '加载中…';
+  else countText = '共 ' + totalN + ' 条 · 完成 ' + doneN + ' / 失败 ' + failN;
 
-  function optionCard(opt, selected, onClick) {
-    return h('div', {
-      key: opt.id,
-      onClick: onClick,
-      style: { cursor: 'pointer', border: selected ? '2px solid #3b82f6' : '1px solid rgba(128,128,128,0.3)', borderRadius: 8, padding: '8px 10px', marginTop: 6, background: selected ? 'rgba(59,130,246,0.08)' : 'transparent' }
-    },
-      h('div', { style: { fontWeight: 600, fontSize: 13 } }, opt.label),
-      h('div', { style: MUTED }, opt.desc)
-    );
-  }
-
-  var dots = h('div', { style: { display: 'flex', gap: 10, margin: '12px 0', flexWrap: 'wrap' } },
-    STEP_LABELS.map(function (lab, i) {
-      var n = i + 1;
-      var active = n === step;
-      var done = n < step;
-      return h('div', { key: lab, style: { display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, opacity: active || done ? 1 : 0.55 } },
-        h('span', { style: { width: 18, height: 18, borderRadius: 9, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 11, background: done ? '#22c55e' : active ? '#3b82f6' : 'rgba(128,128,128,0.25)', color: done || active ? '#fff' : 'inherit' } }, done ? '✓' : String(n)),
-        h('span', null, lab)
-      );
+  var rangeButtons = h('div', { role: 'group', 'aria-label': '时间范围', style: { display: 'inline-flex', alignItems: 'center', gap: 2, padding: 2, borderRadius: 8, border: '1px solid rgba(128,128,128,0.4)' } },
+    HISTORY_RANGES.map(function (r) {
+      var active = r.id === range;
+      return h('button', {
+        key: r.id,
+        type: 'button',
+        'aria-pressed': active ? 'true' : 'false',
+        onClick: function () { setRange(r.id); },
+        style: {
+          padding: '3px 10px', borderRadius: 6, border: 'none',
+          background: active ? '#3b82f6' : 'transparent',
+          color: active ? '#fff' : 'inherit',
+          cursor: 'pointer', fontSize: 12.5, fontWeight: active ? 600 : 400,
+          whiteSpace: 'nowrap', fontFamily: 'inherit'
+        }
+      }, r.label);
     })
   );
 
-  var body = null;
-  if (step === 1) {
-    body = h('div', null,
-      h('div', { style: { fontSize: 14, fontWeight: 600 } }, '① 选择部署形态'),
-      h('div', { style: Object.assign({}, MUTED, { marginTop: 2 }) }, '形态只决定默认通道，之后仍可修改。'),
-      FORM_OPTIONS.map(function (opt) {
-        return optionCard(opt, form.form === opt.id, function () {
-          var next = Object.assign({}, form);
-          next.form = opt.id;
-          if (opt.id === 'single') next.channel = 'local-file';
-          if (opt.id === 'dual') next.channel = 'github';
-          setForm(next);
-        });
+  var searchBox = h('div', { style: { position: 'relative', display: 'flex', alignItems: 'center', flex: narrow ? '1 1 100%' : '1 1 200px', minWidth: 0 } },
+    h('input', {
+      ref: inputRef,
+      type: 'search',
+      value: q,
+      placeholder: '搜索标题 / run_id / 产物',
+      'aria-label': '搜索历史记录',
+      onChange: function (ev) { setQ(ev.target.value); },
+      style: Object.assign({}, INPUT, { fontSize: 12.5, padding: '5px 28px 5px 8px', borderRadius: 8 })
+    }),
+    q ? h('button', {
+      type: 'button',
+      onClick: function () { clearKeyword(true); },
+      'aria-label': '清空搜索',
+      title: '清空搜索',
+      style: { position: 'absolute', right: 4, top: '50%', transform: 'translateY(-50%)', width: 22, height: 22, borderRadius: 6, border: 'none', background: 'transparent', color: MUTED.color, cursor: 'pointer', fontSize: 14, lineHeight: 1, padding: 0 }
+    }, '×') : null
+  );
+
+  var body;
+  if (!role) {
+    body = h('div', { style: Object.assign({}, MUTED, { padding: '14px 2px' }) }, '当前无 Waker 可选');
+  } else if (error) {
+    body = h('div', { style: { marginTop: 10, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', background: 'rgba(239,68,68,0.10)', border: '1px solid rgba(239,68,68,0.35)', borderRadius: 10, padding: '9px 11px', color: '#f87171', fontSize: 13, minWidth: 0 } },
+      h('span', { style: { minWidth: 0, wordBreak: 'break-word', overflowWrap: 'anywhere' } }, '历史加载失败：' + error),
+      h('button', {
+        type: 'button',
+        onClick: function () { setRetryTick(function (n) { return n + 1; }); },
+        style: { padding: '3px 12px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12.5, flex: '0 0 auto', fontFamily: 'inherit' }
+      }, '重试')
+    );
+  } else if (!data) {
+    body = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10 } },
+      [0, 1, 2].map(function (n) {
+        return h('div', { key: 'sk' + n, style: { height: 40, borderRadius: 10, background: 'rgba(128,128,128,0.16)' } });
       })
     );
-  } else if (step === 2) {
-    body = h('div', null,
-      h('div', { style: { fontSize: 14, fontWeight: 600 } }, '② 选择数据通道'),
-      CHANNEL_OPTIONS.map(function (opt) {
-        return optionCard(opt, form.channel === opt.id, function () { set('channel', opt.id); });
-      }),
-      form.channel !== 'local-file' ? h('div', { style: { marginTop: 8 } },
-        field('owner', textInput(form.owner, function (v) { set('owner', v); }, '仓库 owner，例如 your-name')),
-        field('repo', textInput(form.repo, function (v) { set('repo', v); }, '仓库名，例如 waker-status')),
-        field('path', textInput(form.path, function (v) { set('path', v); }, 'status.json', true)),
-        field('ref', textInput(form.ref, function (v) { set('ref', v); }, 'main', true))
-      ) : null
-    );
-  } else if (step === 3) {
-    var tokenBlock = h('div', { style: Object.assign({}, CARD, { marginTop: 10 }) },
-      h('div', { style: { fontSize: 13, fontWeight: 600 } }, '本机写配置口令（X-Waker-Board-Token）'),
-      init.token
-        ? h('code', { style: { display: 'block', marginTop: 4, fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all' } }, init.token)
-        : h('div', { style: { marginTop: 4, color: '#f87171', fontSize: 12 } }, '口令未生成：config.json 不可写或加载失败，请检查目录权限后重新打开面板。'),
-      h('div', { style: Object.assign({}, MUTED, { marginTop: 4 }) },
-        '由宿主生成并落盘到 config.json 的 token 字段。向 /api/waker-board/config 提交配置时需在请求头携带 X-Waker-Board-Token，缺失或不匹配返回 401；该口令仅用于本机接口防伪，不是代码托管凭据。'
-      )
-    );
-    if (form.channel === 'local-file') {
-      body = h('div', null,
-        h('div', { style: { fontSize: 14, fontWeight: 600 } }, '③ status.json 本地路径'),
-        field('status.json 绝对路径', textInput(form.filePath, function (v) { set('filePath', v); }, '/path/to/status.json', true),
-          'local-file 通道直接读本机文件，无需凭据。'),
-        tokenBlock
-      );
-    } else {
-      body = h('div', null,
-        h('div', { style: { fontSize: 14, fontWeight: 600 } }, '③ 凭据文件路径'),
-        field('凭据文件路径', textInput(form.tokenFile, function (v) { set('tokenFile', v); }, '/path/to/credential-file', true),
-          '只保存路径、不保存凭据内容；运行期读取由配置注入。'),
-        h('div', { style: { marginTop: 6, color: '#eab308', fontSize: 12 } }, '注意：凭据不要写进任何产出文件、聊天记录或仓库。'),
-        tokenBlock
-      );
-    }
-  } else if (step === 4) {
-    body = h('div', null,
-      h('div', { style: { fontSize: 14, fontWeight: 600 } }, '④ 产出目录'),
-      field('产出目录（可留空）', textInput(form.outputDir, function (v) { set('outputDir', v); }, '/path/to/output-dir', true),
-        '仅记录到配置，供产物归档与后续分工引用，不影响取数。')
+  } else if (!items.length) {
+    var kw = query;
+    body = h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, padding: '24px 12px', textAlign: 'center', color: MUTED.color, fontSize: 13 } },
+      h('div', null, kw ? ('没有匹配「' + kw + '」的记录') : '该时间范围内暂无记录'),
+      kw
+        ? h('button', {
+            type: 'button',
+            onClick: function () { clearKeyword(true); },
+            style: { padding: '3px 12px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12.5, fontFamily: 'inherit' }
+          }, '清空筛选')
+        : (range !== '30d' ? h('div', { style: { fontSize: 12 } }, '可切换到「7 天」或「30 天」查看更早的记录') : null)
     );
   } else {
-    body = h('div', null,
-      h('div', { style: { fontSize: 14, fontWeight: 600 } }, '⑤ 完成校验'),
-      h('div', { style: Object.assign({}, CARD, { marginTop: 6 }) },
-        h('div', { style: { fontSize: 13 } }, '通道：' + channelLabel(form.channel)),
-        form.channel === 'local-file'
-          ? h('div', { style: Object.assign({}, MUTED, { fontFamily: 'monospace' }) }, '文件：' + (form.filePath || '（未填）'))
-          : h('div', { style: Object.assign({}, MUTED, { fontFamily: 'monospace' }) },
-              (form.owner || '?') + '/' + (form.repo || '?') + ' · ' + (form.path || 'status.json') + ' @ ' + (form.ref || 'main')),
-        h('div', { style: MUTED }, '凭据：' + (form.channel === 'local-file' ? '不需要' : '由配置注入（只保存路径）')),
-        form.outputDir ? h('div', { style: MUTED }, '产出目录：' + form.outputDir) : null
-      ),
-      h('button', {
-        onClick: saveAndVerify,
-        disabled: busy,
-        style: Object.assign({}, BTN_PRIMARY, { marginTop: 10, opacity: busy ? 0.6 : 1, cursor: busy ? 'default' : 'pointer' })
-      }, busy ? '校验中…' : '完成并校验'),
-      result ? h('div', {
-        style: { marginTop: 8, borderRadius: 6, padding: '6px 10px', fontSize: 13, background: result.ok ? 'rgba(34,197,94,0.12)' : 'rgba(239,68,68,0.12)', color: result.ok ? '#4ade80' : '#f87171' }
-      },
-        result.ok ? '配置已保存，校验通过，正在进入看板…' : h('div', null,
-          h('div', null, '配置已保存，但校验未通过：'),
-          (result.errors || []).map(function (e, i) {
-            return h('div', { key: i, style: { fontFamily: 'monospace', fontSize: 12, marginTop: 2 } }, '· ' + e);
-          }),
-          h('button', {
-            onClick: function () { if (props.onDone) props.onDone(); },
-            style: { marginTop: 6, background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', textDecoration: 'underline', padding: 0, fontSize: 12 }
-          }, '仍进入看板（可稍后再刷新）')
-        )
-      ) : null
+    var shown = items.slice(0, visibleCount);
+    var remaining = items.length - shown.length;
+    body = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10, minWidth: 0 } },
+      shown.map(function (e, idx) {
+        var k = histRowKey(e, idx);
+        return h(HistoryRow, {
+          key: k,
+          e: e,
+          narrow: narrow,
+          open: expandedKey === k,
+          onToggle: function () { setExpandedKey(expandedKey === k ? null : k); }
+        });
+      }),
+      remaining > 0 ? h('button', {
+        type: 'button',
+        onClick: function () { setVisibleCount(function (n) { return n + HISTORY_PAGE_SIZE; }); },
+        style: { alignSelf: 'center', marginTop: 2, padding: '4px 14px', borderRadius: 7, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 12.5, fontFamily: 'inherit' }
+      }, '显示更多（剩余 ' + remaining + ' 条）') : null
     );
   }
 
-  var footer = h('div', { style: { display: 'flex', gap: 8, marginTop: 12 } },
-    step > 1 ? h('button', { onClick: function () { setStep(step - 1); }, style: BTN_SECONDARY }, '上一步') : null,
-    step < 5 ? h('button', {
-      onClick: function () { if (stepValid(step)) setStep(step + 1); },
-      disabled: !stepValid(step),
-      style: Object.assign({}, BTN_PRIMARY, { opacity: stepValid(step) ? 1 : 0.5, cursor: stepValid(step) ? 'pointer' : 'default' })
-    }, '下一步') : null
-  );
+  var hintNodes = [];
+  if (data && loadedSlices.length) {
+    hintNodes.push(h('div', { key: 'loaded', style: { fontSize: 11.5, color: MUTED.color, marginTop: 6, wordBreak: 'break-word' } }, '已加载分片: ' + loadedSlices.join('、')));
+  }
+  if (data && missing.length) {
+    hintNodes.push(h('div', { key: 'missing', style: { fontSize: 11.5, color: MUTED.color, marginTop: 4, wordBreak: 'break-word' } }, '分片缺失：' + missing.join('；')));
+  }
 
-  return h('div', { style: { padding: 16, display: 'flex', flexDirection: 'column', maxWidth: 680 } },
-    h('h2', { style: { margin: 0, fontSize: 16 } }, 'Waker 看板 · 首次配置'),
-    h('div', { style: Object.assign({}, MUTED, { marginTop: 4 }) }, '共 5 步；配置写入本机 ~/.dsh/waker-board/config.json，凭据只保存路径不保存内容。'),
-    dots,
-    body,
-    footer
+  return h('section', { 'aria-label': '历史记录', style: Object.assign({}, CARD, { padding: narrow ? '12px' : '14px 16px' }) },
+    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px 12px', flexWrap: 'wrap' } },
+      h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', minWidth: 0 } },
+        h('h2', { style: { margin: 0, fontSize: 15, fontWeight: 650 } }, '历史记录 · ' + roleLabel),
+        h('span', { style: { fontSize: 12, color: MUTED.color, whiteSpace: 'nowrap' } }, countText)
+      ),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: narrow ? '1 1 100%' : '0 1 auto', minWidth: 0 } },
+        rangeButtons,
+        searchBox
+      )
+    ),
+    hintNodes.length ? h('div', null, hintNodes) : null,
+    (loading && data && !error)
+      ? h('div', { role: 'progressbar', 'aria-label': '历史加载中', style: { height: 2, borderRadius: 1, background: 'rgba(59,130,246,0.65)', marginTop: 8, width: '100%' } })
+      : null,
+    body
   );
 }
 
-function WakerBoardPanel() {
-  var c1 = useState(null);
-  var cfg = c1[0];
-  var setCfg = c1[1];
-  var c2 = useState(false);
-  var wizard = c2[0];
-  var setWizard = c2[1];
-  var d1 = useState(null);
-  var view = d1[0];
-  var setView = d1[1];
-  var b1 = useState(false);
-  var isBusy = b1[0];
-  var setBusy = b1[1];
+// ---------- 独立设置弹窗（单页字段；保存 → 校验；首次配置不可取消） ----------
 
-  var loadConfig = useCallback(function () {
-    fetch(API_BASE + 'config')
-      .then(function (r) { return r.json(); })
-      .then(function (j) { setCfg(j); })
-      .catch(function (e) { setCfg({ complete: false, error: String((e && e.message) || e), config: null }); });
-  }, []);
+function settingsInitial(cfg) {
+  var src = (cfg && cfg.config) || {};
+  var fm = (src.form === 'single' || src.form === 'dual' || src.form === 'custom') ? src.form : 'dual';
+  var ch = (src.channel === 'github' || src.channel === 'gitee' || src.channel === 'local-file') ? src.channel : 'github';
+  return {
+    form: fm,
+    channel: ch,
+    owner: src.owner || '',
+    repo: src.repo || '',
+    path: src.path || '',
+    ref: src.ref || '',
+    tokenFile: src.tokenFile || '',
+    filePath: src.filePath || '',
+    outputDir: src.outputDir || '',
+    pollMs: 30000
+  };
+}
 
-  var load = useCallback(function (refresh) {
-    setBusy(true);
-    var p = refresh ? API_BASE + 'refresh' : API_BASE + 'state';
-    fetch(p, refresh ? { method: 'POST' } : undefined)
-      .then(function (r) { return r.json(); })
-      .then(function (j) { setView({ t: Date.now(), body: j }); })
-      .catch(function (e) { setView({ t: Date.now(), body: { ok: false, error: String((e && e.message) || e) } }); })
-      .finally(function () { setBusy(false); });
-  }, []);
+function settingsSnapshot(f) {
+  return JSON.stringify([
+    f.form, f.channel,
+    String(f.owner || '').trim(), String(f.repo || '').trim(), String(f.path || '').trim(),
+    String(f.ref || '').trim(), String(f.tokenFile || '').trim(), String(f.filePath || '').trim(),
+    String(f.outputDir || '').trim()
+  ]);
+}
 
-  var complete = Boolean(cfg && cfg.complete);
+function SettingsModal(props) {
+  var first = Boolean(props.first);
+  var cfg = props.cfg || {};
+  var initRef = useRef(settingsInitial(cfg));
+  var initialSnapRef = useRef(settingsSnapshot(initRef.current));
 
-  useEffect(function () { loadConfig(); }, [loadConfig]);
+  var stForm = useState(initRef.current);
+  var form = stForm[0];
+  var setForm = stForm[1];
+  var stToken = useState(cfg.token || '');
+  var token = stToken[0];
+  var setToken = stToken[1];
+  var stErrors = useState({});
+  var errors = stErrors[0];
+  var setErrors = stErrors[1];
+  var stTopErr = useState(null);
+  var topError = stTopErr[0];
+  var setTopError = stTopErr[1];
+  var stVerifyErrs = useState(null);
+  var verifyErrors = stVerifyErrs[0];
+  var setVerifyErrors = stVerifyErrs[1];
+  var stBusy = useState(false);
+  var busy = stBusy[0];
+  var setBusy = stBusy[1];
+  var stPhase = useState('');
+  var busyPhase = stPhase[0];
+  var setBusyPhase = stPhase[1];
+  var stDone = useState(false);
+  var done = stDone[0];
+  var setDone = stDone[1];
+  var stConfirm = useState(false);
+  var confirmDiscard = stConfirm[0];
+  var setConfirmDiscard = stConfirm[1];
+
+  var fieldRefs = useRef({});
+  var dialogRef = useRef(null);
+  var aliveRef = useRef(true);
+  var closeTimerRef = useRef(null);
+  var closeRef = useRef(null);
+
   useEffect(function () {
-    if (!complete) return undefined;
-    load(false);
+    aliveRef.current = true;
+    if (dialogRef.current) {
+      try { dialogRef.current.focus({ preventScroll: true }); } catch (e) {}
+    }
+    return function () {
+      aliveRef.current = false;
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  var isLocal = form.channel === 'local-file';
+
+  function isDirty() {
+    return settingsSnapshot(form) !== initialSnapRef.current;
+  }
+
+  function setField(key, val) {
+    setForm(function (f) {
+      var n = Object.assign({}, f);
+      n[key] = val;
+      return n;
+    });
+    if (errors[key]) {
+      setErrors(function (prev) {
+        if (!prev[key]) return prev;
+        var n = Object.assign({}, prev);
+        delete n[key];
+        return n;
+      });
+    }
+  }
+
+  function requiredFor(key) {
+    if (form.channel === 'local-file') return key === 'filePath';
+    return key === 'owner' || key === 'repo' || key === 'path' || key === 'ref' || key === 'tokenFile';
+  }
+
+  function validateField(key) {
+    if (!requiredFor(key)) return;
+    var val = String(form[key] || '').trim();
+    if (!val) {
+      setErrors(function (prev) {
+        var n = Object.assign({}, prev);
+        if (n[key] === '必填') return prev;
+        n[key] = '必填';
+        return n;
+      });
+    } else if (errors[key]) {
+      setErrors(function (prev) {
+        if (!prev[key]) return prev;
+        var n = Object.assign({}, prev);
+        delete n[key];
+        return n;
+      });
+    }
+  }
+
+  function validateAll(f) {
+    var errs = {};
+    if (f.channel === 'local-file') {
+      if (!String(f.filePath || '').trim()) errs.filePath = '必填';
+    } else {
+      ['owner', 'repo', 'path', 'ref', 'tokenFile'].forEach(function (k) {
+        if (!String(f[k] || '').trim()) errs[k] = '必填';
+      });
+    }
+    return errs;
+  }
+
+  function focusFirstError(errs) {
+    for (var i = 0; i < FIELD_ORDER.length; i++) {
+      var k = FIELD_ORDER[i];
+      if (errs[k]) {
+        var el = fieldRefs.current[k];
+        if (el) {
+          try { el.focus(); } catch (e) {}
+          try { el.scrollIntoView({ block: 'center' }); } catch (e2) {}
+        }
+        return;
+      }
+    }
+  }
+
+  function syncToken(t) {
+    if (t && t !== token) {
+      setToken(t);
+      if (props.onTokenSync) props.onTokenSync(t);
+    }
+  }
+
+  function pickForm(id) {
+    if (busy || done) return;
+    setForm(function (f) {
+      var ch = f.channel;
+      if (id === 'single') ch = 'local-file';
+      else if (id === 'dual') ch = 'github';
+      return Object.assign({}, f, { form: id, channel: ch });
+    });
+    setErrors({});
+    setTopError(null);
+    setVerifyErrors(null);
+  }
+
+  function pickChannel(id) {
+    if (busy || done) return;
+    setForm(function (f) {
+      var n = Object.assign({}, f);
+      n.channel = id;
+      return n;
+    });
+    setErrors({});
+    setTopError(null);
+    setVerifyErrors(null);
+  }
+
+  function requestClose() {
+    if (busy || done) return;
+    if (confirmDiscard) {
+      setConfirmDiscard(false);
+      return;
+    }
+    if (first) return;
+    if (isDirty()) {
+      setConfirmDiscard(true);
+      return;
+    }
+    if (props.onClose) props.onClose();
+  }
+  closeRef.current = requestClose;
+
+  useEffect(function () {
+    function onKey(ev) {
+      if (ev.key === 'Escape' || ev.key === 'Esc') {
+        if (closeRef.current) closeRef.current();
+      }
+    }
+    window.addEventListener('keydown', onKey);
+    return function () { window.removeEventListener('keydown', onKey); };
+  }, []);
+
+  function doSave() {
+    if (busy || done) return;
+    var errs = validateAll(form);
+    setErrors(errs);
+    setTopError(null);
+    if (Object.keys(errs).length) {
+      focusFirstError(errs);
+      return;
+    }
+    setDone(false);
+    setBusy(true);
+    setBusyPhase('save');
+    var payload = {
+      channel: form.channel,
+      form: form.form,
+      owner: String(form.owner || '').trim(),
+      repo: String(form.repo || '').trim(),
+      path: String(form.path || '').trim(),
+      ref: String(form.ref || '').trim(),
+      tokenFile: String(form.tokenFile || '').trim(),
+      filePath: String(form.filePath || '').trim(),
+      outputDir: String(form.outputDir || '').trim(),
+      pollMs: 30000
+    };
+    var headers = { 'content-type': 'application/json' };
+    if (token) headers['x-waker-board-token'] = token;
+    fetch(API_BASE + 'config', { method: 'POST', headers: headers, body: JSON.stringify(payload) })
+      .then(function (r) {
+        return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; });
+      })
+      .then(function (j) {
+        if (!aliveRef.current) return;
+        if (!j || j.ok !== true) {
+          if (j && j.config && j.config.token) syncToken(j.config.token);
+          var msg = (j && j.error) ? String(j.error) : '保存失败（无错误信息）';
+          if (isAuthError(msg)) msg = msg + '（写配置口令缺失或不匹配；可展开下方「写配置口令」核对后重试）';
+          setTopError('保存失败：' + msg);
+          setBusy(false);
+          setBusyPhase('');
+          return;
+        }
+        if (j.config && j.config.token) syncToken(j.config.token);
+        initialSnapRef.current = settingsSnapshot(form);
+        setVerifyErrors(null);
+        setBusyPhase('verify');
+        return fetch(API_BASE + 'verify', { method: 'POST' })
+          .then(function (r2) {
+            return r2.json().catch(function () {
+              return { ok: false, errors: ['校验接口返回非 JSON（HTTP ' + r2.status + '）'] };
+            });
+          })
+          .then(function (v) {
+            if (!aliveRef.current) return;
+            setBusy(false);
+            setBusyPhase('');
+            if (v && v.ok === true) {
+              setDone(true);
+              setVerifyErrors(null);
+              closeTimerRef.current = setTimeout(function () {
+                if (!aliveRef.current) return;
+                if (props.onEnterBoard) props.onEnterBoard();
+              }, 800);
+            } else {
+              var list = (v && Array.isArray(v.errors) && v.errors.length)
+                ? v.errors.map(function (x) { return String(x); })
+                : ['校验未通过（宿主未返回具体错误）'];
+              setVerifyErrors(list);
+            }
+          })
+          .catch(function (e2) {
+            if (!aliveRef.current) return;
+            setBusy(false);
+            setBusyPhase('');
+            setVerifyErrors(['校验请求失败：' + String((e2 && e2.message) || e2)]);
+          });
+      })
+      .catch(function (e) {
+        if (!aliveRef.current) return;
+        setTopError('保存失败：' + String((e && e.message) || e));
+        setBusy(false);
+        setBusyPhase('');
+      });
+  }
+
+  function isAuthError(msg) {
+    var s = String(msg || '').toLowerCase();
+    return s.indexOf('401') >= 0 || s.indexOf('unauthorized') >= 0 || s.indexOf('token') >= 0;
+  }
+
+  function bindRef(key) {
+    return function (el) {
+      if (el) fieldRefs.current[key] = el;
+      else delete fieldRefs.current[key];
+    };
+  }
+
+  function inputProps(key) {
+    var hasErr = Boolean(errors[key]);
+    return {
+      ref: bindRef(key),
+      value: form[key] || '',
+      onChange: function (ev) { setField(key, ev.target.value); },
+      onBlur: function () { validateField(key); },
+      'aria-invalid': hasErr ? 'true' : 'false',
+      style: Object.assign({}, INPUT, {
+        background: MODAL_INPUT_BG,
+        color: MODAL_TEXT,
+        borderColor: hasErr ? '#ef4444' : MODAL_BORDER,
+        fontSize: 13,
+        padding: '7px 9px',
+        borderRadius: 8
+      })
+    };
+  }
+
+  function renderField(key, labelText, required, placeholder, hint) {
+    var hasErr = Boolean(errors[key]);
+    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 } },
+      h('label', { htmlFor: 'wb-set-' + key, style: { fontSize: 12.5, color: MODAL_MUTED } },
+        labelText,
+        required ? h('span', { style: { color: '#f87171', marginLeft: 3 } }, '*') : null
+      ),
+      h('input', Object.assign({
+        id: 'wb-set-' + key,
+        type: 'text',
+        placeholder: placeholder || '',
+        'aria-required': required ? 'true' : 'false',
+        autoComplete: 'off',
+        spellCheck: false
+      }, inputProps(key))),
+      hasErr
+        ? h('div', { role: 'alert', style: { fontSize: 12, color: '#f87171' } }, errors[key] === '必填' ? '此项必填' : String(errors[key]))
+        : (hint ? h('div', { style: { fontSize: 11.5, color: MODAL_MUTED, lineHeight: 1.45 } }, hint) : null)
+    );
+  }
+
+  function renderOptions(list, current, onPick) {
+    return h('div', { role: 'radiogroup', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8 } },
+      list.map(function (opt) {
+        var active = opt.id === current;
+        return h('button', {
+          key: opt.id,
+          type: 'button',
+          role: 'radio',
+          'aria-checked': active ? 'true' : 'false',
+          disabled: busy || done,
+          onClick: function () { onPick(opt.id); },
+          style: {
+            textAlign: 'left', padding: '8px 10px', borderRadius: 9, cursor: 'pointer', fontFamily: 'inherit',
+            color: MODAL_TEXT, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2,
+            background: active ? 'rgba(59,130,246,0.16)' : MODAL_INPUT_BG,
+            border: '1px solid ' + (active ? '#3b82f6' : MODAL_BORDER)
+          }
+        },
+          h('span', { style: { fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 } },
+            h('span', {
+              'aria-hidden': 'true',
+              style: {
+                width: 12, height: 12, borderRadius: '50%', display: 'inline-block', boxSizing: 'border-box', flex: '0 0 auto',
+                border: '2px solid ' + (active ? '#3b82f6' : '#6b7280'),
+                background: active ? '#3b82f6' : 'transparent',
+                boxShadow: active ? ('inset 0 0 0 2px ' + MODAL_INPUT_BG) : 'none'
+              }
+            }),
+            opt.label
+          ),
+          h('span', { style: { fontSize: 11.5, color: MODAL_MUTED, lineHeight: 1.45 } }, opt.desc)
+        );
+      })
+    );
+  }
+
+  var tokenWarn = null;
+  if (!token) {
+    tokenWarn = '未取到写配置口令' + (cfg.token_error ? '（' + String(cfg.token_error) + '）' : '') + '：提交保存会因缺少口令被宿主拒绝（401）。';
+  } else if (cfg.token_error) {
+    tokenWarn = '宿主口令异常：' + String(cfg.token_error) + '（保存可能返回 401）。';
+  }
+
+  var title = first ? 'Waker 看板 · 首次配置' : '看板设置';
+
+  var fieldsGrid = h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10 } },
+    isLocal
+      ? renderField('filePath', 'status.json 路径（filePath）', true, '<本机目录>/status.json', '本机绝对路径，如 <本机目录>/status.json')
+      : [
+          h('div', { key: 'f-owner' }, renderField('owner', '仓库所有者（owner）', true, '例如 org-or-user')),
+          h('div', { key: 'f-repo' }, renderField('repo', '仓库名（repo）', true, '例如 dsh-status')),
+          h('div', { key: 'f-path' }, renderField('path', 'status.json 仓库路径（path）', true, '例如 status/status.json')),
+          h('div', { key: 'f-ref' }, renderField('ref', '分支（ref）', true, '例如 main')),
+          h('div', { key: 'f-tokenFile' }, renderField('tokenFile', '凭据文件路径（tokenFile）', true, '<本机目录>/token.txt', '只存路径，不存凭据内容；由宿主读取该文件')),
+          h('div', { key: 'f-outputDir' }, renderField('outputDir', '输出目录（outputDir）', false, '<本机目录>/output', '可空；导出器产物输出目录，仅存路径'))
+        ],
+    isLocal
+      ? h('div', { key: 'f-outputDir' }, renderField('outputDir', '输出目录（outputDir）', false, '<本机目录>/output', '可空；导出器产物输出目录，仅存路径'))
+      : null
+  );
+
+  var verifyFailBox = verifyErrors ? h('div', { role: 'alert', style: { background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.45)', borderRadius: 9, padding: '9px 11px', display: 'flex', flexDirection: 'column', gap: 6 } },
+    h('div', { style: { fontSize: 13, fontWeight: 600, color: '#fca5a5' } }, '配置已保存，但校验未通过：'),
+    h('ul', { style: { margin: 0, paddingLeft: 18, fontSize: 12.5, color: '#fecaca', lineHeight: 1.6, wordBreak: 'break-word', overflowWrap: 'anywhere' } },
+      verifyErrors.map(function (m, i) { return h('li', { key: 've' + i }, m); })
+    ),
+    h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+      h('button', {
+        type: 'button',
+        onClick: function () {
+          setVerifyErrors(null);
+          if (dialogRef.current) { try { dialogRef.current.scrollTop = 0; } catch (e) {} }
+        },
+        style: Object.assign({}, BTN_SECONDARY, { color: MODAL_TEXT, borderColor: MODAL_BORDER, fontSize: 12.5, padding: '4px 12px' })
+      }, '留在此处修改'),
+      h('button', {
+        type: 'button',
+        onClick: function () { if (props.onEnterBoard) props.onEnterBoard(); },
+        style: Object.assign({}, BTN_SECONDARY, { color: MODAL_TEXT, borderColor: MODAL_BORDER, fontSize: 12.5, padding: '4px 12px' })
+      }, '仍进入看板')
+    )
+  ) : null;
+
+  var primaryLabel = busy
+    ? (busyPhase === 'verify' ? '校验中…' : '保存中…')
+    : (done ? '校验通过' : (verifyErrors ? '重新保存并校验' : '保存并校验'));
+
+  var footer = h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', paddingTop: 2 } },
+    h('span', { style: { fontSize: 12, color: done ? '#86efac' : MODAL_MUTED, flex: '1 1 180px', minWidth: 0, lineHeight: 1.5 } },
+      first
+        ? (done ? '校验通过，正在进入看板…' : '首次配置需保存并校验后进入看板')
+        : (done ? '校验通过，正在进入看板…' : '保存后将立即调用校验（POST verify）')
+    ),
+    h('div', { style: { display: 'flex', gap: 8, flex: '0 0 auto' } },
+      (!first && !done)
+        ? h('button', {
+            type: 'button',
+            disabled: busy,
+            onClick: requestClose,
+            style: Object.assign({}, BTN_SECONDARY, { color: MODAL_TEXT, borderColor: MODAL_BORDER, opacity: busy ? 0.5 : 1, fontFamily: 'inherit' })
+          }, '取消')
+        : null,
+      h('button', {
+        type: 'button',
+        disabled: busy || done,
+        onClick: doSave,
+        style: Object.assign({}, BTN_PRIMARY, { opacity: (busy || done) ? 0.65 : 1, cursor: (busy || done) ? 'default' : 'pointer', fontFamily: 'inherit' })
+      }, primaryLabel)
+    )
+  );
+
+  var panel = h('div', {
+    ref: dialogRef,
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-label': title,
+    tabIndex: -1,
+    onMouseDown: function (ev) { ev.stopPropagation(); },
+    style: {
+      width: 'min(680px, 100%)', maxHeight: 'calc(100vh - 32px)', overflowY: 'auto', overscrollBehavior: 'contain',
+      background: MODAL_BG, color: MODAL_TEXT, border: '1px solid ' + MODAL_BORDER, borderRadius: 14,
+      boxShadow: '0 24px 64px rgba(0,0,0,0.55)', padding: '18px 20px 16px', boxSizing: 'border-box',
+      position: 'relative', display: 'flex', flexDirection: 'column', gap: 12, outline: 'none'
+    }
+  },
+    h('div', { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 } },
+      h('div', { style: { minWidth: 0 } },
+        h('h2', { style: { margin: 0, fontSize: 17, fontWeight: 700 } }, title),
+        first
+          ? h('div', { style: { fontSize: 12, color: MODAL_MUTED, marginTop: 3, lineHeight: 1.5 } }, '尚未完成看板配置：请选择部署形态与数据通道，填写后「保存并校验」。')
+          : null
+      ),
+      first
+        ? null
+        : h('button', {
+            type: 'button',
+            onClick: requestClose,
+            disabled: busy || done,
+            'aria-label': '关闭设置',
+            style: { flex: '0 0 auto', width: 28, height: 28, borderRadius: 8, border: '1px solid ' + MODAL_BORDER, background: 'transparent', color: MODAL_MUTED, cursor: (busy || done) ? 'default' : 'pointer', fontSize: 16, lineHeight: 1, padding: 0, opacity: busy ? 0.5 : 1 }
+          }, '×')
+    ),
+    topError ? h('div', { role: 'alert', style: { background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.45)', borderRadius: 9, padding: '8px 11px', color: '#fca5a5', fontSize: 13, lineHeight: 1.5, wordBreak: 'break-word', overflowWrap: 'anywhere' } }, topError) : null,
+    done ? h('div', { role: 'status', style: { background: 'rgba(34,197,94,0.12)', border: '1px solid rgba(34,197,94,0.45)', borderRadius: 9, padding: '8px 11px', color: '#86efac', fontSize: 13, lineHeight: 1.5 } }, '保存并校验通过，正在进入看板…') : null,
+    verifyFailBox,
+    confirmDiscard ? h('div', { role: 'alertdialog', 'aria-label': '放弃未保存的修改？', style: { background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.45)', borderRadius: 9, padding: '8px 11px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: 13, color: '#fcd34d' } },
+      h('span', null, '放弃未保存的修改？'),
+      h('div', { style: { display: 'flex', gap: 6, flex: '0 0 auto' } },
+        h('button', { type: 'button', onClick: function () { setConfirmDiscard(false); }, style: Object.assign({}, BTN_SECONDARY, { color: MODAL_TEXT, borderColor: MODAL_BORDER, fontSize: 12.5, padding: '4px 10px', fontFamily: 'inherit' }) }, '继续编辑'),
+        h('button', { type: 'button', onClick: function () { if (props.onClose) props.onClose(); }, style: Object.assign({}, BTN_SECONDARY, { color: '#fca5a5', borderColor: 'rgba(239,68,68,0.5)', fontSize: 12.5, padding: '4px 10px', fontFamily: 'inherit' }) }, '放弃并关闭')
+      )
+    ) : null,
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+      h('div', { style: { fontSize: 13, fontWeight: 600 } }, '部署形态'),
+      renderOptions(FORM_OPTIONS, form.form, pickForm)
+    ),
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+      h('div', { style: { fontSize: 13, fontWeight: 600 } }, '数据通道'),
+      renderOptions(CHANNEL_OPTIONS, form.channel, pickChannel),
+      form.channel === 'gitee'
+        ? h('div', { style: { fontSize: 12, color: '#fcd34d', lineHeight: 1.5 } }, 'Gitee 适配器已实现但未实测（TODO-冒烟）；校验失败时请先改用 GitHub 或本地文件通道。')
+        : null
+    ),
+    fieldsGrid,
+    h('details', { style: { border: '1px solid ' + MODAL_BORDER, borderRadius: 9, padding: '8px 10px', background: 'rgba(15,21,36,0.5)' } },
+      h('summary', { style: { cursor: 'pointer', fontSize: 13, fontWeight: 600, color: MODAL_TEXT } }, '写配置口令（X-Waker-Board-Token）'),
+      h('div', { style: { marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 } },
+        tokenWarn ? h('div', { role: 'alert', style: { fontSize: 12.5, color: '#fbbf24', background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.4)', borderRadius: 7, padding: '6px 8px', lineHeight: 1.5, wordBreak: 'break-word' } }, tokenWarn) : null,
+        h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', minWidth: 0 } },
+          h('code', { style: { flex: '1 1 auto', minWidth: 0, fontSize: 12, fontFamily: 'monospace', wordBreak: 'break-all', background: MODAL_INPUT_BG, border: '1px solid ' + MODAL_BORDER, borderRadius: 6, padding: '5px 7px', color: token ? '#93c5fd' : MODAL_MUTED } }, token || '（无口令）'),
+          token ? h(CopyButton, { text: token }) : null
+        ),
+        h('div', { style: { fontSize: 11.5, color: MODAL_MUTED, lineHeight: 1.5 } }, '口令由宿主生成并随 config.json 保存，仅用于本机写配置校验（请求头 x-waker-board-token），不是账号凭据。')
+      )
+    ),
+    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '6px 10px', borderRadius: 8, background: 'rgba(15,21,36,0.5)', border: '1px solid ' + MODAL_BORDER, fontSize: 12.5, color: MODAL_MUTED, flexWrap: 'wrap' } },
+      h('span', null, '每 30 秒自动检查（pollMs 30000）'),
+      h('span', { style: { fontSize: 11.5 } }, '只存凭据文件路径，不存凭据内容')
+    ),
+    footer
+  );
+
+  return h('div', {
+    onMouseDown: function (ev) {
+      if (ev.target === ev.currentTarget) requestClose();
+    },
+    style: {
+      position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 1000,
+      background: 'rgba(6,10,20,0.62)', display: 'flex', alignItems: 'center', justifyContent: 'center',
+      padding: 16, boxSizing: 'border-box'
+    }
+  }, panel);
+}
+
+// ---------- 主面板：整页铺满（宽屏左栏 + 右栏，窄屏顶部横滑条 + 单列） ----------
+
+function WakerBoardPanel() {
+  var narrow = useIsNarrow();
+
+  var stCfg = useState({ loading: true, data: null, error: null });
+  var cfgState = stCfg[0];
+  var setCfgState = stCfg[1];
+  var stView = useState(null);
+  var view = stView[0];
+  var setView = stView[1];
+  var stLoadErr = useState(null);
+  var loadErr = stLoadErr[0];
+  var setLoadErr = stLoadErr[1];
+  var stBusy = useState(false);
+  var isBusy = stBusy[0];
+  var setIsBusy = stBusy[1];
+  var stModal = useState(null);
+  var modal = stModal[0];
+  var setModal = stModal[1];
+  var stSelected = useState('');
+  var selected = stSelected[0];
+  var setSelected = stSelected[1];
+  var stHistSeq = useState(0);
+  var histSeq = stHistSeq[0];
+  var setHistSeq = stHistSeq[1];
+
+  var aliveRef = useRef(true);
+  var busyRef = useRef(false);
+  var autoOpenedRef = useRef(false);
+  var initialLoadedRef = useRef(false);
+
+  function fetchConfig(silent) {
+    if (!silent) {
+      setCfgState(function (p) { return { loading: true, data: p.data, error: null }; });
+    }
+    fetch(API_BASE + 'config', { cache: 'no-store' })
+      .then(function (r) {
+        return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; });
+      })
+      .then(function (j) {
+        if (!aliveRef.current) return;
+        var okPayload = j && typeof j === 'object' && (
+          typeof j.complete === 'boolean' || typeof j.exists === 'boolean' ||
+          typeof j.path === 'string' || (j.config && typeof j.config === 'object')
+        );
+        if (!okPayload) {
+          var msg = (j && j.error) ? String(j.error) : '配置接口返回格式异常';
+          setCfgState(function (p) { return { loading: false, data: p.data, error: msg }; });
+          return;
+        }
+        setCfgState({ loading: false, data: j, error: null });
+      })
+      .catch(function (e) {
+        if (!aliveRef.current) return;
+        setCfgState(function (p) { return { loading: false, data: p.data, error: String((e && e.message) || e) }; });
+      });
+  }
+
+  function load(manual) {
+    if (manual) {
+      if (busyRef.current) return;
+      busyRef.current = true;
+      setIsBusy(true);
+    }
+    var stateUrl = manual ? (API_BASE + 'refresh') : (API_BASE + 'state');
+    var stateOpts = manual ? { method: 'POST', cache: 'no-store' } : { cache: 'no-store' };
+    fetch(stateUrl, stateOpts)
+      .then(function (r) {
+        return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; });
+      })
+      .then(function (j) {
+        if (!aliveRef.current) return;
+        if (!j || j.ok === false) {
+          setLoadErr((j && j.error) ? String(j.error) : '取数失败');
+          if (manual) { busyRef.current = false; setIsBusy(false); }
+          return;
+        }
+        setLoadErr(null);
+        setView(function (prev) {
+          var prevSnap = (prev && prev.snapshot) ? prev.snapshot : null;
+          var newSnap = (j.snapshot && typeof j.snapshot === 'object') ? j.snapshot : null;
+          return { t: new Date().toISOString(), body: j, snapshot: newSnap || prevSnap };
+        });
+        if (manual) {
+          busyRef.current = false;
+          setIsBusy(false);
+          setHistSeq(function (n) { return n + 1; });
+        }
+      })
+      .catch(function (e) {
+        if (!aliveRef.current) return;
+        setLoadErr(String((e && e.message) || e));
+        if (manual) { busyRef.current = false; setIsBusy(false); }
+      });
+  }
+
+  useEffect(function () {
+    aliveRef.current = true;
+    fetchConfig(false);
+    return function () { aliveRef.current = false; };
+  }, []);
+
+  var cfgData = cfgState.data;
+  var cfgComplete = Boolean(cfgData && cfgData.complete === true);
+  var cfgLoading = cfgState.loading && !cfgData;
+
+  useEffect(function () {
+    if (cfgComplete && !initialLoadedRef.current) {
+      initialLoadedRef.current = true;
+      load(false);
+    }
+  }, [cfgComplete]);
+
+  useEffect(function () {
+    if (cfgState.loading || cfgState.error) return;
+    var d = cfgState.data;
+    if (!d || d.complete === true) return;
+    if (autoOpenedRef.current) return;
+    autoOpenedRef.current = true;
+    setModal({ first: true });
+  }, [cfgState]);
+
+  useEffect(function () {
+    if (!cfgComplete || modal) return undefined;
     var timer = setInterval(function () { load(false); }, 30000);
     return function () { clearInterval(timer); };
-  }, [complete, load]);
+  }, [cfgComplete, modal]);
 
-  if (!cfg) {
-    return h('div', { style: { padding: 16 } }, h('div', { style: MUTED }, '配置加载中…'));
+  function openSettings() { setModal({ first: false }); }
+  function closeSettings() { setModal(null); }
+  function enterBoard() {
+    initialLoadedRef.current = true;
+    setModal(null);
+    fetchConfig(true);
+    load(true);
   }
-  if (!complete || wizard) {
-    return h(Wizard, {
-      initial: cfg.config || {},
-      onDone: function () {
-        setWizard(false);
-        loadConfig();
-        load(false);
-      }
+  function handleTokenSync(t) {
+    setCfgState(function (p) {
+      if (!p.data) return p;
+      var d = Object.assign({}, p.data);
+      d.token = t;
+      d.token_error = null;
+      if (d.config && typeof d.config === 'object') d.config = Object.assign({}, d.config, { token: t });
+      return Object.assign({}, p, { data: d });
     });
   }
+  function selectRole(role) {
+    setSelected(role);
+  }
 
-  var body = view && view.body;
-  var snap = body && body.snapshot;
-  var exporter = snap && snap.exporter;
-  var online = Boolean(exporter && exporter.online);
-  var pill;
-  if (!body) pill = { color: '#9ca3af', text: '加载中…' };
-  else if (!snap) pill = { color: '#ef4444', text: '无数据' + (body.error ? ' · ' + body.error : '') };
-  else if (online) pill = { color: '#22c55e', text: '导出器在线 · ' + exporter.age_s + 's 前心跳' };
-  else pill = { color: '#6b7280', text: '导出器离线 · ' + (exporter && exporter.age_s != null ? exporter.age_s + 's 未心跳' : '无心跳记录') };
-  return h('div', { style: { padding: 16, display: 'flex', flexDirection: 'column', gap: 8, maxWidth: 720, boxSizing: 'border-box', maxHeight: 'calc(100vh - 72px)', overflowY: 'auto', overscrollBehavior: 'contain' } },
-    h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
-      h('h2', { style: { margin: 0, fontSize: 16 } }, 'Waker 派单看板'),
-      h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: pill.color } },
-        h('span', { style: { width: 8, height: 8, borderRadius: 4, background: pill.color, display: 'inline-block' } }),
-        pill.text
-      ),
-      h('button', {
-        style: Object.assign({}, BTN_SMALL, { marginLeft: 'auto' }),
-        onClick: function () { setWizard(true); }
-      }, '重配'),
-      h('button', {
-        style: Object.assign({}, BTN_SMALL, { cursor: isBusy ? 'default' : 'pointer' }),
-        disabled: isBusy,
-        onClick: function () { load(true); }
-      }, isBusy ? '刷新中…' : '立即刷新')
-    ),
-    snap && exporter && exporter.host ? h('div', { style: MUTED },
-      '导出器 ' + (exporter.host || '?') +
-      (exporter.version ? ' · v' + exporter.version : '') +
-      (exporter.cli ? ' · ' + exporter.cli : '') +
-      (exporter.last_ok_at ? ' · 最近成功 ' + fmtTime(exporter.last_ok_at) : '') +
-      (!online && exporter.last_error ? ' · 最后错误 ' + exporter.last_error : '')
-    ) : null,
-    body && body.error ? h('div', { style: { background: 'rgba(239,68,68,0.12)', color: '#f87171', borderRadius: 6, padding: '6px 10px', fontSize: 13 } }, '取数问题: ' + body.error) : null,
-    snap && snap.wakers ? snap.wakers.map(WakerCard) : h('div', { style: MUTED }, snap ? 'status.json 无 wakers 行' : '等待首轮拉取…'),
-    snap ? h(HistoryPanel, null) : null,
-    snap && snap.account ? h('div', { style: MUTED },
-      '额度: ' + (snap.account.credits != null ? snap.account.credits : '未知') +
-      ' · 来源: ' + (snap.account.source === 'official' ? '官方接口' : '不可用（个人版接口未落地）')
-    ) : null,
-    view ? h('div', { style: Object.assign({}, MUTED, { marginTop: 4 }) },
-      '本视图取回于 ' + new Date(view.t).toLocaleTimeString() +
-      (body && body.fetched_at ? ' · 宿主轮询于 ' + fmtTime(body.fetched_at) : '') +
-      (snap && snap.schemaVersion ? ' · 契约 v' + snap.schemaVersion : '')
-    ) : null
+  // 选中角色：会话内保留；若该角色不在当前 wakers 里则回退到首行（不写死顺序/数量）。
+  var snap = (view && view.snapshot) ? view.snapshot : null;
+  var wakers = (snap && Array.isArray(snap.wakers)) ? snap.wakers : [];
+  var activeRole = '';
+  var i;
+  for (i = 0; i < wakers.length; i++) {
+    if (wakers[i] && wakers[i].role === selected) { activeRole = selected; break; }
+  }
+  if (!activeRole && wakers.length) activeRole = (wakers[0] && wakers[0].role) || '';
+  var activeWaker = null;
+  for (i = 0; i < wakers.length; i++) {
+    if (wakers[i] && wakers[i].role === activeRole) { activeWaker = wakers[i]; break; }
+  }
+  var exporter = (snap && snap.exporter) ? snap.exporter : null;
+  var exporterOnline = Boolean(exporter && exporter.online === true);
+  var exporterOffline = Boolean(exporter && exporter.online === false);
+  var activeInfo = activeWaker ? wakerDisplayInfo(activeWaker, exporterOffline) : null;
+
+  var cfgInner = (cfgData && cfgData.config && typeof cfgData.config === 'object') ? cfgData.config : {};
+  var FORM_LABELS = { single: '单机', dual: '双机', custom: '自定义' };
+  var channelText = cfgComplete
+    ? (channelLabel(cfgInner.channel || 'github') + (cfgInner.form ? ' · ' + (FORM_LABELS[cfgInner.form] || cfgInner.form) : ''))
+    : '-';
+
+  var cfgHint = (cfgState.error && cfgData) ? h('div', { role: 'status', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 10, fontSize: 12.5, color: '#fbbf24', background: 'rgba(245,158,11,0.10)', border: '1px solid rgba(245,158,11,0.35)', borderRadius: 9, padding: '6px 10px', lineHeight: 1.5 } },
+    h('span', { style: { minWidth: 0, wordBreak: 'break-word', overflowWrap: 'anywhere' } }, '配置刷新失败：' + cfgState.error),
+    h('button', {
+      type: 'button',
+      onClick: function () { fetchConfig(true); },
+      style: Object.assign({}, BTN_SECONDARY, { color: '#fcd34d', borderColor: 'rgba(245,158,11,0.4)', fontSize: 12, padding: '2px 10px', fontFamily: 'inherit', flex: '0 0 auto' })
+    }, '重试')
+  ) : null;
+
+  var header = h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 10, minWidth: 0 } },
+    h('h1', { style: { margin: 0, fontSize: 18, fontWeight: 700, lineHeight: 1.35, minWidth: 0 } }, activeRole ? roleLabelOf(activeRole) : 'Waker 派单看板'),
+    activeInfo ? h(StatusTag, { color: activeInfo.shownMeta.color, label: activeInfo.shownMeta.label }) : null,
+    exporter
+      ? (exporterOnline
+          ? h(StatusTag, { color: '#22c55e', label: '导出器在线' })
+          : h(StatusTag, { color: '#9ca3af', label: '导出器离线' + (exporter.age_s != null ? ' · ' + exporter.age_s + 's 未心跳' : '') }))
+      : null,
+    h('span', { style: { flex: '1 1 auto' } }),
+    h('button', {
+      type: 'button',
+      onClick: function () { load(true); },
+      disabled: isBusy || !cfgComplete || Boolean(modal),
+      'aria-label': '立即刷新',
+      style: Object.assign({}, BTN_SECONDARY, {
+        fontSize: 12.5, padding: '5px 12px', fontFamily: 'inherit', flex: '0 0 auto',
+        opacity: (isBusy || !cfgComplete || Boolean(modal)) ? 0.6 : 1,
+        cursor: (isBusy || !cfgComplete || Boolean(modal)) ? 'default' : 'pointer'
+      })
+    }, isBusy ? '刷新中…' : '立即刷新')
   );
+
+  var errBar = loadErr ? h('div', { role: 'alert', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 10, background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.45)', borderRadius: 10, padding: '8px 11px', color: '#f87171', fontSize: 13, lineHeight: 1.5, minWidth: 0 } },
+    h('span', { style: { minWidth: 0, wordBreak: 'break-word', overflowWrap: 'anywhere' } }, '取数问题：' + loadErr),
+    h('button', {
+      type: 'button',
+      onClick: function () { load(true); },
+      disabled: isBusy,
+      style: Object.assign({}, BTN_SECONDARY, { color: '#fca5a5', borderColor: 'rgba(239,68,68,0.5)', fontSize: 12.5, padding: '3px 12px', fontFamily: 'inherit', flex: '0 0 auto' })
+    }, isBusy ? '重试中…' : '重试')
+  ) : null;
+
+  var firstLoadingNode = h('div', { style: Object.assign({}, CARD, { padding: '18px 16px', display: 'flex', flexDirection: 'column', gap: 8 }) },
+    h('div', { style: MUTED }, '加载中…'),
+    h('div', { style: { height: 14, width: '38%', borderRadius: 6, background: 'rgba(128,128,128,0.16)' } }),
+    h('div', { style: { height: 40, width: '100%', borderRadius: 8, background: 'rgba(128,128,128,0.12)' } }),
+    h('div', { style: { height: 40, width: '100%', borderRadius: 8, background: 'rgba(128,128,128,0.12)' } })
+  );
+
+  var guide = h('div', { style: Object.assign({}, CARD, { padding: '28px 20px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, textAlign: 'center' }) },
+    h('div', { style: { fontSize: 16, fontWeight: 700 } }, '先完成设置'),
+    h('div', { style: Object.assign({}, MUTED, { maxWidth: 420, lineHeight: 1.6, fontSize: 13 }) }, '当前尚未完成看板配置。打开设置，选择部署形态与数据通道并保存校验后，这里会显示各 Waker 的最新派单与历史记录。'),
+    h('button', {
+      type: 'button',
+      onClick: openSettings,
+      style: Object.assign({}, BTN_PRIMARY, { fontFamily: 'inherit' })
+    }, '打开设置')
+  );
+
+  var cfgErrBlock = h('div', { style: Object.assign({}, CARD, { borderColor: 'rgba(239,68,68,0.45)', background: 'rgba(239,68,68,0.10)', display: 'flex', flexDirection: 'column', gap: 8 }) },
+    h('div', { style: { color: '#f87171', fontSize: 13.5, fontWeight: 600 } }, '配置读取失败'),
+    h('div', { style: { color: '#fca5a5', fontSize: 12.5, lineHeight: 1.5, wordBreak: 'break-word', overflowWrap: 'anywhere' } }, cfgState.error || '未知错误'),
+    h('div', { style: { display: 'flex', gap: 8 } },
+      h('button', {
+        type: 'button',
+        onClick: function () { fetchConfig(false); },
+        style: Object.assign({}, BTN_SECONDARY, { color: '#fca5a5', borderColor: 'rgba(239,68,68,0.5)', fontFamily: 'inherit' })
+      }, '重试')
+    )
+  );
+
+  var mainChildren;
+  if (cfgLoading) {
+    mainChildren = [h('div', { key: 'loading', style: Object.assign({}, CARD, { padding: '18px 16px' }) }, h('span', { style: MUTED }, '加载中…'))];
+  } else if (cfgState.error && !cfgData) {
+    mainChildren = [h('div', { key: 'cfgerr', style: { marginBottom: 10 } }, h('h1', { style: { margin: '0 0 10px', fontSize: 18, fontWeight: 700 } }, 'Waker 派单看板')), h('div', { key: 'cfgerrbox' }, cfgErrBlock)];
+  } else if (!cfgComplete) {
+    mainChildren = [
+      h('div', { key: 'h', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 10 } },
+        h('h1', { style: { margin: 0, fontSize: 18, fontWeight: 700 } }, 'Waker 派单看板'),
+        h(StatusTag, { color: '#9ca3af', label: '尚未配置' })
+      ),
+      cfgHint ? h('div', { key: 'cfghint' }, cfgHint) : null,
+      h('div', { key: 'guide' }, guide)
+    ];
+  } else {
+    mainChildren = [h('div', { key: 'top', style: { minWidth: 0 } }, header, cfgHint, errBar)];
+    if (!view) {
+      mainChildren.push(h('div', { key: 'noview', style: { minWidth: 0 } },
+        loadErr
+          ? h('div', { style: Object.assign({}, CARD, { padding: '20px 16px', display: 'flex', flexDirection: 'column', gap: 6 }) },
+              h('div', { style: { fontSize: 13.5, fontWeight: 600 } }, '尚未取到数据'),
+              h('div', { style: Object.assign({}, MUTED, { lineHeight: 1.5 }) }, '请点击「重试」或右上角「立即刷新」重新取数。')
+            )
+          : firstLoadingNode
+      ));
+    } else {
+      var viewT = view.t;
+      var bodyFetchedAt = (view.body && view.body.fetched_at) ? view.body.fetched_at : null;
+      mainChildren.push(h('div', { key: 'cards', style: { display: 'grid', gridTemplateColumns: narrow ? 'minmax(0, 1fr)' : 'minmax(0, 1.4fr) minmax(0, 0.8fr)', gap: 12, alignItems: 'start', marginBottom: 12, minWidth: 0 } },
+        h(LatestCard, { w: activeWaker, snapExists: Boolean(snap), forceOffline: exporterOffline }),
+        h(ConnCard, { exporter: exporter, fetchedAt: bodyFetchedAt || viewT, channelText: channelText, onOpenSettings: openSettings })
+      ));
+      mainChildren.push(h('div', { key: 'hist', style: { marginBottom: 12, minWidth: 0 } },
+        h(HistorySection, { role: activeRole, roleLabel: roleLabelOf(activeRole), reloadSeq: histSeq, narrow: narrow })
+      ));
+      mainChildren.push(h('div', { key: 'foot', style: { minWidth: 0 } },
+        h(BoardFoot, { snap: snap, viewT: viewT, fetchedAt: bodyFetchedAt })
+      ));
+    }
+  }
+
+  var rightCol = h('div', { role: 'main', style: { flex: '1 1 auto', minWidth: 0, padding: narrow ? '10px 10px 14px' : '14px 18px 12px', boxSizing: 'border-box' } }, mainChildren);
+
+  var leftCol;
+  if (cfgLoading || (cfgComplete && !view && !loadErr)) {
+    leftCol = h(SidebarLoading, { narrow: narrow });
+  } else if (cfgComplete && view) {
+    if (narrow) {
+      leftCol = h(WakerStrip, { wakers: wakers, selectedRole: activeRole, forceOffline: exporterOffline, onSelect: selectRole });
+    } else {
+      leftCol = h(WakerSidebar, { wakers: wakers, snap: snap, fetchedAt: view && view.body ? view.body.fetched_at : null, selectedRole: activeRole, forceOffline: exporterOffline, onSelect: selectRole });
+    }
+  } else if (narrow) {
+    leftCol = h('div', { style: { padding: '10px 12px', borderBottom: '1px solid rgba(128,128,128,0.22)' } }, h('span', { style: MUTED }, cfgComplete ? '暂无数据' : '尚未配置'));
+  } else {
+    leftCol = h('aside', { 'aria-label': 'Waker 列表', style: { flex: '0 0 240px', width: 240, boxSizing: 'border-box', borderRight: '1px solid rgba(128,128,128,0.22)', padding: '14px 14px' } },
+      h('div', { style: { fontSize: 12.5, fontWeight: 700, letterSpacing: '0.04em', color: MUTED.color } }, 'Waker 派单看板'),
+      h('div', { style: Object.assign({}, MUTED, { marginTop: 10 }) }, cfgComplete ? '暂无数据' : '尚未配置')
+    );
+  }
+
+  var root = h('div', {
+    style: {
+      width: '100%', boxSizing: 'border-box', maxHeight: 'calc(100vh - 72px)',
+      overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain',
+      display: 'flex', flexDirection: narrow ? 'column' : 'row', alignItems: 'stretch', minWidth: 0
+    }
+  }, leftCol, rightCol);
+
+  var modalEl = (modal && cfgData) ? h(SettingsModal, {
+    key: modal.first ? 'first' : 'normal',
+    first: Boolean(modal.first),
+    cfg: cfgData,
+    onClose: closeSettings,
+    onEnterBoard: enterBoard,
+    onTokenSync: handleTokenSync
+  }) : null;
+
+  return h(react.Fragment, null, root, modalEl);
 }
 
 function WakerBoardIcon(props) {
@@ -723,3 +1798,7 @@ exports.apply = apply;
 exports.inject = inject;
 return module.exports;
 }});
+
+
+
+

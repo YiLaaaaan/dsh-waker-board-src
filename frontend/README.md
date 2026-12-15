@@ -89,6 +89,34 @@ DSH 双面包插件：B 机 Waker 派单看板。宿主半边按通道定时轮�
 - `lib/client.js` 是手写 `__ModuleLoader__` bundle，改 UI 直接编辑该文件。
 - `lib/store.js` 为纯函数（无 IO），契约校验与展示态计算都在这里。
 
+## v0.4.0 · A 方案布局重设计（2026-12-15）
+
+只改 `lib/client.js`（+ 版本号与本节说明），不改接口/契约/后端文件；仍为手写 React `h()` 单文件 bundle，零新增依赖。
+
+- **A 方案整页铺满**：根容器去掉 `maxWidth:720` 与居中，改 `width:100%` + `boxSizing:'border-box'`，
+  保留 `maxHeight:'calc(100vh - 72px)'` / `overflowY:'auto'` / `overscrollBehavior:'contain'`。
+  宽屏（>720px）左栏 240px 固定 + 右栏 `flex:1; minWidth:0`；最新派单卡与连接状态卡双卡并排
+  `minmax(0,1.4fr) minmax(0,0.8fr)`；窄屏（≤720px，`window.matchMedia('(max-width: 720px)')`）顶部横向可滑 Waker 条 + 单列，无横向滚动。
+- **左栏**：标题「Waker 派单看板」+ Waker 条目（圆标、角色中文名、状态点/短文案、最近时间；选中浅蓝底 + 左 3px 蓝条），
+  底部显示最近检查时间与契约版本；按 `snapshot.wakers` 数组渲染，不写死顺序/数量。
+- **右栏**：头部（角色名 + 六态徽标 + 导出器在线/离线徽标 + 立即刷新）→ 取数异常红条（仅异常时）→ 双卡
+  （最新派单卡 ｜ 连接状态卡，含「⚙ 设置」入口）→ 按选中 Waker 的历史区 → 页脚（取回时间、额度 `account.credits/source`）。
+- **独立设置弹窗**（替代原 5 步向导）：蒙层浮层，点遮罩 / × / Esc 关闭，保存中不可关；有未保存修改时确认「放弃未保存的修改？」。
+  单页字段：部署形态（单机/双机/自定义，切换带出默认通道，custom 保留当前通道）、数据通道（GitHub/Gitee/本地文件）、
+  owner/repo/path/ref/tokenFile（GitHub/Gitee 必填，只存路径不存凭据内容）、filePath（local-file 必填）、outputDir（可空）、
+  折叠区展示写配置口令（缺失/异常时提示会 401）、只读「每 30 秒自动检查（pollMs 30000）」。
+  保存流程：必填校验（trim）→ `POST config`（带头 `x-waker-board-token`）→ 成功后 `POST verify`；
+  保存失败红条不关弹窗可重试；verify 通过绿条并自动关闭、刷新 config/state/历史；verify 未通过列出 errors，提供「仍进入看板」「留在此处修改」。
+  首次未配置（`complete=false`）自动弹「首次配置」（无取消/无 ×，遮罩与 Esc 不关），背景渲染「先完成设置」引导卡 + 「打开设置」。
+- **按 Waker 的历史**：标题「历史记录 · <角色中文名>」，取消角色下拉；时间档今天/7 天/30 天（**默认 7 天**）+ 关键字搜索
+  （300ms 防抖、可一键清除）；请求参数 `history?range=<range>&role=<role>&q=<关键字>&limit=500`；
+  切换 Waker 时保留时间档与关键字，旧列表先保留并显示细加载条；条件变化重置已显示条数为 20；
+  「显示更多（剩余 N 条）」每次 +20；顶部「共 N 条 · 完成 x / 失败 y」（summary 优先、缺失用本地 items 统计兜底）；
+  行可展开明细（run_id、完整标题、开始/完成时间、耗时、状态、全部产物、错误全文）；空态/失败/骨架/分片缺失提示齐备。
+- **状态与降级**：六态配色与离线规则沿用（导出器离线：头部徽标、左栏「陈旧·离线」置灰、最新卡半透明、连接卡 last_error、历史仍可看）；
+  主卡与历史行均覆盖「完成（无产物）」灰色降级标签（`state==='done'` 且无产物且无摘要/无错误摘要时，不改后端 state）；
+  首屏加载不闪空态，30s 轮询静默，取数失败红条「取数问题：<error>」+ 重试且保留旧快照。
+
 ## v0.3.2 · 面板整体限高滚动
 - 看板根容器改为可滚动：maxHeight = calc(100vh - 72px)、overflowY auto、overscroll contain，保证历史区与额度行在窗口内可达。
 - 与 v0.3.1 的历史列表 380px 限高叠加：内层滚动（列表）+ 外层滚动（整块面板）。
