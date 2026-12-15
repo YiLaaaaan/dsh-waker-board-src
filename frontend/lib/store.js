@@ -167,6 +167,133 @@ export function decorateHistory(raw, limit = 10) {
     .map((e) => ({ run_id: e.run_id, role: e.role, state: e.state, finished_at: e.finished_at, total_ms: e.total_ms, error_summary: e.error_summary }));
 }
 
+// ---------- 历史（契约 v2.1）：时间窗口 / 分片合并 / 筛选 ----------
+// 展示口径与旧 decorateHistory 一致：只认终态 done|failed，按 finished_at 倒序。
+// v2.1 新增：session_title（任务标题）、artifacts（产物名）、时间窗口、角色与关键字筛选。
+export const HISTORY_STATES = ['done', 'failed'];
+
+export function rangeDays(range) {
+  if (range === 'today') return 1;
+  if (range === '7d') return 7;
+  if (range === 'all') return 3650;
+  const n = Number(range);
+  if (Number.isFinite(n) && n > 0) return Math.min(3650, Math.floor(n));
+  return 30;
+}
+
+// 窗口起点：today 取本地当日 00:00，其余按天数回溯。
+export function cutoffMs(range, now = Date.now()) {
+  if (range === 'today') {
+    const d = new Date(now);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+  return now - rangeDays(range) * 86400000;
+}
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+
+// 覆盖窗口需要的月份分片键（'YYYY-MM'），从旧到新。导出器按月写 history/YYYY-MM.json。
+export function monthKeysForRange(range, now = Date.now()) {
+  const s = new Date(cutoffMs(range, now));
+  const e = new Date(now);
+  let y = s.getFullYear();
+  let m = s.getMonth();
+  const ey = e.getFullYear();
+  const em = e.getMonth();
+  const out = [];
+  let guard = 0;
+  while ((y < ey || (y === ey && m <= em)) && guard++ < 400) {
+    out.push(y + '-' + pad2(m + 1));
+    m += 1;
+    if (m > 11) { m = 0; y += 1; }
+  }
+  return out;
+}
+
+function artNames(a) {
+  if (!Array.isArray(a)) return [];
+  const out = [];
+  for (const x of a) {
+    if (typeof x === 'string' && x) out.push(x);
+    else if (isObj(x)) {
+      const n = str(x.name) || str(x.path) || str(x.title);
+      if (n) out.push(n);
+    }
+  }
+  return out.slice(0, 12);
+}
+
+// 单条历史规范化；非终态/坏条目返回 null（分片里可能混入 running 快照）。
+export function normalizeHistoryItem(e) {
+  if (!isObj(e)) return null;
+  if (!HISTORY_STATES.includes(e.state)) return null;
+  const finished = str(e.finished_at);
+  return {
+    run_id: str(e.run_id),
+    role: str(e.role),
+    state: e.state,
+    session_title: clip(e.session_title, 120),
+    finished_at: finished,
+    total_ms: num(e.total_ms),
+    error_summary: clip(e.error_summary, SUMMARY_MAX),
+    artifacts: artNames(e.artifacts),
+    _t: Date.parse(finished || '') || 0,
+  };
+}
+
+// 多源合并（status.json 内 history + 各月分片）→ 去重 → 按窗口/角色/关键字筛选 → 倒序截断。
+// limit 默认 500（30 天正常量级远小于此；上限 2000 防止分片异常膨胀）。
+export function mergeHistory(list, opts = {}) {
+  const range = opts.range || '30d';
+  const role = str(opts.role) || '';
+  const kw = String(opts.q || '').trim().toLowerCase();
+  const limit = Number.isFinite(opts.limit) ? opts.limit : 500;
+  const cut = cutoffMs(range, opts.now != null ? opts.now : Date.now());
+  const seen = new Set();
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const it = normalizeHistoryItem(raw);
+    if (!it) continue;
+    const key = it.run_id || ((it.role || '') + '@' + (it.finished_at || ''));
+    if (seen.has(key)) continue;
+    if (!it._t || it._t < cut) continue;
+    if (role && it.role !== role) continue;
+    if (kw) {
+      const hay = [it.session_title, it.role, it.error_summary, it.run_id, it.artifacts.join(' ')]
+        .filter(Boolean).join(' ').toLowerCase();
+      if (hay.indexOf(kw) < 0) continue;
+    }
+    seen.add(key);
+    out.push(it);
+  }
+  out.sort((a, b) => b._t - a._t);
+  return out.slice(0, Math.max(1, Math.min(2000, limit))).map((it) => ({
+    run_id: it.run_id,
+    role: it.role,
+    state: it.state,
+    session_title: it.session_title,
+    finished_at: it.finished_at,
+    total_ms: it.total_ms,
+    error_summary: it.error_summary,
+    artifacts: it.artifacts,
+  }));
+}
+
+// 面板表头统计：总数 + 按角色 + 按状态。
+export function summarizeHistory(items) {
+  const list = Array.isArray(items) ? items : [];
+  const by_role = {};
+  const by_state = {};
+  for (const it of list) {
+    const r = it.role || 'unknown';
+    by_role[r] = (by_role[r] || 0) + 1;
+    const s = it.state || 'unknown';
+    by_state[s] = (by_state[s] || 0) + 1;
+  }
+  return { total: list.length, by_role: by_role, by_state: by_state };
+}
+
 // account：契约 source=official|none；credits 允许 null。
 export function decorateAccount(raw) {
   const a = isObj(raw && raw.account) ? raw.account : {};

@@ -2,8 +2,8 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join as joinPath } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { CHANNELS, isConfigComplete, pickSource } from './github-source.js';
-import { validate, decorate, decorateHistory, decorateAccount, joinDispatch } from './store.js';
+import { CHANNELS, isConfigComplete, pickSource, fetchMonthSlices } from './github-source.js';
+import { validate, decorate, decorateHistory, decorateAccount, joinDispatch, mergeHistory, summarizeHistory, monthKeysForRange, rangeDays } from './store.js';
 
 /**
  * dsh-waker-board 宿主半边 v2：
@@ -140,6 +140,9 @@ export function apply(ctx) {
         state.error = errors.length ? ('contract errors: ' + errors.join('; ')) : null;
         state.fetched_at = new Date().toISOString();
         state.sha = got.sha || null;
+        // v2.1：面板历史视图需要 status.json 内的全量 history（展示层再截断），
+        // 与按月分片合并；rawHistory 只存内存，不进 API 的 state 快照。
+        state.rawHistory = Array.isArray(got.status.history) ? got.status.history : [];
         state.snapshot = {
           schemaVersion: got.status.schemaVersion != null ? got.status.schemaVersion : 1,
           generated_at: got.status.generated_at || null,
@@ -170,6 +173,54 @@ export function apply(ctx) {
       if (Date.now() - lastPollAt >= interval) runPoll().catch(() => {});
     }, 5000);
     runPoll().catch(() => {});
+
+    // ---------- v2.1 历史视图：status.json 内 history + 按月分片 ----------
+    // 分片（history/YYYY-MM.json）由导出器按月写出，缺失按"未生成"处理；
+    // 结果按 range（today|7d|30d|all）+ role + q 过滤，60 秒内同参数复用。
+    let historyCache = { key: null, at: 0, value: null };
+
+    async function historyView(query) {
+      const range = query.range || '30d';
+      const role = query.role || '';
+      const q = query.q || '';
+      const limitRaw = Number(query.limit);
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(2000, Math.floor(limitRaw)) : 500;
+      const key = [range, role, q, limit].join('|');
+      if (historyCache.key === key && historyCache.value && Date.now() - historyCache.at < 60000) {
+        return historyCache.value;
+      }
+      if (!cfg || !isConfigComplete(cfg)) {
+        return {
+          ok: false,
+          range: range,
+          days: rangeDays(range),
+          error: state.config_error || ('config incomplete: ' + CONFIG_PATH),
+          summary: { total: 0, by_role: {}, by_state: {} },
+          items: [],
+        };
+      }
+      const months = monthKeysForRange(range);
+      let slices = { runs: [], loaded: [], missing: [] };
+      try {
+        slices = await fetchMonthSlices(cfg, months);
+      } catch (e) {
+        slices.missing = slices.missing.concat([String((e && e.message) || e)]);
+      }
+      const pool = (state.rawHistory || []).concat(slices.runs || []);
+      const items = mergeHistory(pool, { range: range, role: role, q: q, limit: limit });
+      const value = {
+        ok: true,
+        range: range,
+        days: rangeDays(range),
+        months: months,
+        slices: { loaded: slices.loaded || [], missing: slices.missing || [] },
+        fetched_at: new Date().toISOString(),
+        summary: summarizeHistory(items),
+        items: items,
+      };
+      historyCache = { key: key, at: Date.now(), value: value };
+      return value;
+    }
 
     function writeJson(res, code, obj) {
       res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -233,6 +284,28 @@ export function apply(ctx) {
         },
       },
       {
+        // v2.1 历史视图（只读）：?range=today|7d|30d|all&role=&q=&limit=
+        kind: 'exact',
+        auth: 'anonymous',
+        path: '/api/waker-board/history',
+        handler: (req, res) => {
+          if (req.method !== 'GET') return writeJson(res, 405, { ok: false, error: 'method-not-allowed' });
+          let params = {};
+          try {
+            const u = new URL(req.url, 'http://127.0.0.1');
+            params = {
+              range: u.searchParams.get('range') || '30d',
+              role: u.searchParams.get('role') || '',
+              q: u.searchParams.get('q') || '',
+              limit: u.searchParams.get('limit') || '',
+            };
+          } catch (e) { /* 解析失败按默认参数 */ }
+          historyView(params)
+            .then((v) => writeJson(res, 200, v))
+            .catch((e) => writeJson(res, 200, { ok: false, error: String((e && e.message) || e), items: [] }));
+        },
+      },
+      {
         // 首绑向导：GET 读配置状态（含 complete 判定、现有字段回显与写接口口令），
         // POST 为写接口 —— 必须携带 X-Waker-Board-Token（值 = config.json 的 token 字段），
         // 缺失或不匹配返回 401。
@@ -272,6 +345,7 @@ export function apply(ctx) {
               filePath: typeof body.filePath === 'string' ? body.filePath.trim() : '',
               outputDir: typeof body.outputDir === 'string' ? body.outputDir.trim() : '',
               form: typeof body.form === 'string' ? body.form : null,
+              log: typeof body.log === 'string' && body.log.trim() ? body.log.trim() : null,
               token: expected,
               pollMs: Number(body.pollMs) > 0 ? Math.max(10000, Number(body.pollMs)) : 30000,
             };
@@ -282,6 +356,7 @@ export function apply(ctx) {
               return writeJson(res, 500, { ok: false, error: '写配置失败: ' + ((e && e.message) || e) });
             }
             reloadConfig();
+            historyCache = { key: null, at: 0, value: null };
             runPoll().catch(() => {});
             writeJson(res, 200, { ok: true, complete: isConfigComplete(cfg), config: publicConfig(cfg) });
           }).catch((e) => writeJson(res, 400, { ok: false, error: String((e && e.message) || e) }));

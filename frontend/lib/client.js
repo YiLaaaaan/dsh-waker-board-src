@@ -33,6 +33,9 @@ var BTN_PRIMARY = { padding: '5px 16px', borderRadius: 6, border: 'none', backgr
 var BTN_SECONDARY = { padding: '5px 16px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 13 };
 var BTN_SMALL = { padding: '3px 12px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 13 };
 
+// 历史列表：面板底部常被视口裁掉，改为列表区自身滚动，避免'看不到下面'
+var HISTORY_SCROLL = { maxHeight: 380, overflowY: 'auto', overscrollBehavior: 'contain', display: 'flex', flexDirection: 'column', gap: 2, paddingRight: 6, paddingTop: 6, borderTop: '1px solid rgba(128,128,128,0.18)' };
+
 var STEP_LABELS = ['形态', '通道', '凭据 / 路径', '产出目录', '完成校验'];
 
 // 形态三档：只决定默认通道，之后仍可改。
@@ -173,6 +176,128 @@ function HistoryList(props) {
   );
 }
 
+// ---------- v2.1 历史面板：30 天窗口 / 角色 / 关键字 / 明细展开 ----------
+// 数据源：GET api/waker-board/history?range=&role=&q=（宿主合并 status.json 内 history 与按月分片）。
+var HISTORY_RANGES = [
+  { id: 'today', label: '今天' },
+  { id: '7d', label: '7 天' },
+  { id: '30d', label: '30 天' }
+];
+
+function HistoryRow(props) {
+  var e = props.e;
+  var open = props.open;
+  var onToggle = props.onToggle;
+  var meta = STATE_META[e.state] || STATE_META.unknown;
+  var title = e.session_title || e.run_id || '(无标题)';
+  var arts = e.artifacts && e.artifacts.length ? e.artifacts : [];
+  return h('div', { style: { borderBottom: '1px solid rgba(128,128,128,0.18)', padding: '4px 0' } },
+    h('div', {
+      style: { display: 'flex', gap: 8, alignItems: 'baseline', fontSize: 12, flexWrap: 'wrap', cursor: 'pointer' },
+      onClick: onToggle
+    },
+      h('span', { style: { width: 8, height: 8, borderRadius: 4, background: meta.color, flex: '0 0 auto' } }),
+      h('span', { style: { flex: '0 0 auto', color: MUTED.color } }, fmtTime(e.finished_at)),
+      h('span', { style: { flex: '0 0 auto' } }, ROLE_LABELS[e.role] || e.role || '?'),
+      h('span', { style: { color: meta.color, flex: '0 0 auto' } }, e.state === 'done' ? '完成' : '失败'),
+      h('span', { style: { flex: '1 1 160px', minWidth: 80, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, title),
+      e.total_ms != null ? h('span', { style: MUTED }, fmtDuration(e.total_ms)) : null,
+      arts.length ? h('span', { style: MUTED }, '产物 ' + arts.length) : null,
+      h('span', { style: MUTED }, open ? '▾' : '▸')
+    ),
+    open ? h('div', { style: { marginTop: 4, paddingLeft: 16, fontSize: 12, display: 'flex', flexDirection: 'column', gap: 3 } },
+      h('div', { style: MUTED }, 'run_id: ' + (e.run_id || '-')),
+      arts.length ? h('div', { style: MUTED }, '产物: ' + arts.join('、')) : null,
+      e.error_summary ? h('div', { style: { color: '#f87171', whiteSpace: 'pre-wrap', wordBreak: 'break-all' } }, e.error_summary) : null
+    ) : null
+  );
+}
+
+function HistoryPanel(props) {
+  var stOpen = useState(false); var open = stOpen[0]; var setOpen = stOpen[1];
+  var stRange = useState(props && props.range ? props.range : '30d'); var range = stRange[0]; var setRange = stRange[1];
+  var stRole = useState(''); var role = stRole[0]; var setRole = stRole[1];
+  var stQ = useState(''); var q = stQ[0]; var setQ = stQ[1];
+  var stData = useState(null); var data = stData[0]; var setData = stData[1];
+  var stLoad = useState(false); var loading = stLoad[0]; var setLoading = stLoad[1];
+  var stErr = useState(null); var error = stErr[0]; var setErr = stErr[1];
+  var stExp = useState(null); var exp = stExp[0]; var setExp = stExp[1];
+
+  var load = useCallback(function (r, ro, kw) {
+    setLoading(true);
+    setErr(null);
+    fetch(API_BASE + 'history?range=' + encodeURIComponent(r) + '&role=' + encodeURIComponent(ro) + '&q=' + encodeURIComponent(kw), { cache: 'no-store' })
+      .then(function (res) { return res.json(); })
+      .then(function (v) { setData(v); setLoading(false); })
+      .catch(function (e) { setErr(String((e && e.message) || e)); setLoading(false); });
+  }, []);
+
+  useEffect(function () {
+    if (!open) return;
+    var h = setTimeout(function () { load(range, role, q); }, 250);
+    return function () { clearTimeout(h); };
+  }, [open, range, role, q, load]);
+
+  var items = (data && data.items) || [];
+  var summary = (data && data.summary) || { total: 0, by_state: {} };
+  var slices = (data && data.slices) || { loaded: [], missing: [] };
+  var doneN = summary.by_state.done || 0;
+  var failN = summary.by_state.failed || 0;
+
+  var rangeButtons = HISTORY_RANGES.map(function (r) {
+    var active = r.id === range;
+    return h('button', {
+      key: r.id,
+      style: Object.assign({}, BTN_SMALL, active ? { background: '#3b82f6', color: '#fff', border: 'none' } : null),
+      onClick: function () { setRange(r.id); }
+    }, r.label);
+  });
+
+  var roleSel = h('select', {
+    value: role,
+    style: { padding: '4px 6px', borderRadius: 6, border: '1px solid rgba(128,128,128,0.4)', background: 'transparent', color: 'inherit', fontSize: 12 },
+    onChange: function (ev) { setRole(ev.target.value); }
+  },
+    h('option', { value: '' }, '全部角色'),
+    h('option', { value: 'product' }, '产品顾问'),
+    h('option', { value: 'frontend' }, '前端'),
+    h('option', { value: 'backend' }, '后端'),
+    h('option', { value: 'qa' }, '测试')
+  );
+
+  var rows = items.map(function (e) {
+    var key = e.run_id || (e.role + '@' + e.finished_at);
+    return h(HistoryRow, { key: key, e: e, open: exp === key, onToggle: function () { setExp(exp === key ? null : key); } });
+  });
+
+  return h('div', { style: CARD },
+    h('button', {
+      onClick: function () { setOpen(!open); },
+      style: { background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0, fontSize: 13, width: '100%', textAlign: 'left' }
+    }, (open ? '▾' : '▸') + ' 历史记录' + (data ? '（' + summary.total + ' 条 · 完成 ' + doneN + ' / 失败 ' + failN + '）' : '')),
+    open ? h('div', { style: { marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 } },
+      h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+        rangeButtons,
+        roleSel,
+        h('input', {
+          value: q,
+          placeholder: '搜标题 / 产物 / run_id',
+          style: Object.assign({}, INPUT, { flex: '1 1 160px', width: 'auto', fontSize: 12 }),
+          onChange: function (ev) { setQ(ev.target.value); }
+        }),
+        h('button', { style: BTN_SMALL, onClick: function () { load(range, role, q); } }, loading ? '加载中…' : '刷新'),
+        data ? h('span', { style: Object.assign({}, MUTED, { fontSize: 11 }) }, items.length + ' 条') : null
+      ),
+      error ? h('div', { style: { color: '#f87171', fontSize: 12 } }, '加载失败: ' + error) : null,
+      data && data.ok === false ? h('div', { style: { color: '#f87171', fontSize: 12 } }, '取数失败: ' + (data.error || '-')) : null,
+      data && slices.missing && slices.missing.length ? h('div', { style: Object.assign({}, MUTED, { fontSize: 11 }) }, '分片缺失: ' + slices.missing.join('；')) : null,
+      data && slices.loaded && slices.loaded.length ? h('div', { style: Object.assign({}, MUTED, { fontSize: 11 }) }, '已加载分片: ' + slices.loaded.join('、')) : null,
+      !loading && !items.length ? h('div', { style: MUTED }, data ? '这个范围内没有记录' : '展开后自动加载') : null,
+      rows.length ? h('div', { style: HISTORY_SCROLL }, rows) : null
+    ) : null
+  );
+}
+
 function WakerCard(w) {
   var stateKey = w.display || w.state || 'unknown';
   var meta = STATE_META[stateKey] || STATE_META.unknown;
@@ -190,12 +315,16 @@ function WakerCard(w) {
   var sessionTitle = pick(w, 'session_title');
   var summary = pick(w, 'summary');
   var runState = w.state;
+  // G2 探针实验结论（B 机 2026-12-10）：被拒绝的 run 终态同样是 success，
+  // 且无产物、无摘要——纯绿"已完成"会误导，降级为灰色"完成（无产物）"。
+  var noOutput = runState === 'done' && !artText && !summary;
+  var shownMeta = noOutput ? { color: '#9ca3af', label: '完成（无产物）' } : meta;
   var elapsed = runState === 'running' ? elapsedMin(startedAt) : null;
   return h('div', { key: w.role || 'waker', style: Object.assign({}, CARD, { border: border, opacity: offline || runState === 'never' ? 0.5 : 1 }) },
     h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-      h('span', { style: { width: 10, height: 10, borderRadius: 5, background: meta.color, display: 'inline-block', flex: '0 0 auto' } }),
+      h('span', { style: { width: 10, height: 10, borderRadius: 5, background: shownMeta.color, display: 'inline-block', flex: '0 0 auto' } }),
       h('b', null, ROLE_LABELS[w.role] || w.role),
-      h('span', { style: { color: meta.color, fontSize: 13 } }, meta.label),
+      h('span', { style: { color: shownMeta.color, fontSize: 13 } }, shownMeta.label),
       dur ? h('span', { style: MUTED }, '历时 ' + fmtDuration(dur)) : null,
       w.dispatch && w.dispatch.session_key ? h('span', { style: Object.assign({}, MUTED, { marginLeft: 'auto', fontFamily: 'monospace' }) }, w.dispatch.session_key) : null
     ),
@@ -513,7 +642,7 @@ function WakerBoardPanel() {
   else if (!snap) pill = { color: '#ef4444', text: '无数据' + (body.error ? ' · ' + body.error : '') };
   else if (online) pill = { color: '#22c55e', text: '导出器在线 · ' + exporter.age_s + 's 前心跳' };
   else pill = { color: '#6b7280', text: '导出器离线 · ' + (exporter && exporter.age_s != null ? exporter.age_s + 's 未心跳' : '无心跳记录') };
-  return h('div', { style: { padding: 16, display: 'flex', flexDirection: 'column', gap: 8, maxWidth: 720 } },
+  return h('div', { style: { padding: 16, display: 'flex', flexDirection: 'column', gap: 8, maxWidth: 720, boxSizing: 'border-box', maxHeight: 'calc(100vh - 72px)', overflowY: 'auto', overscrollBehavior: 'contain' } },
     h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
       h('h2', { style: { margin: 0, fontSize: 16 } }, 'Waker 派单看板'),
       h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: pill.color } },
@@ -539,7 +668,7 @@ function WakerBoardPanel() {
     ) : null,
     body && body.error ? h('div', { style: { background: 'rgba(239,68,68,0.12)', color: '#f87171', borderRadius: 6, padding: '6px 10px', fontSize: 13 } }, '取数问题: ' + body.error) : null,
     snap && snap.wakers ? snap.wakers.map(WakerCard) : h('div', { style: MUTED }, snap ? 'status.json 无 wakers 行' : '等待首轮拉取…'),
-    snap ? h(HistoryList, { items: snap.history || [] }) : null,
+    snap ? h(HistoryPanel, null) : null,
     snap && snap.account ? h('div', { style: MUTED },
       '额度: ' + (snap.account.credits != null ? snap.account.credits : '未知') +
       ' · 来源: ' + (snap.account.source === 'official' ? '官方接口' : '不可用（个人版接口未落地）')

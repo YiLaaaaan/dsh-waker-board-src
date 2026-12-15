@@ -88,3 +88,25 @@ DSH 双面包插件：B 机 Waker 派单看板。宿主半边按通道定时轮�
 
 - `lib/client.js` 是手写 `__ModuleLoader__` bundle，改 UI 直接编辑该文件。
 - `lib/store.js` 为纯函数（无 IO），契约校验与展示态计算都在这里。
+
+## v0.3.2 · 面板整体限高滚动
+- 看板根容器改为可滚动：maxHeight = calc(100vh - 72px)、overflowY auto、overscroll contain，保证历史区与额度行在窗口内可达。
+- 与 v0.3.1 的历史列表 380px 限高叠加：内层滚动（列表）+ 外层滚动（整块面板）。
+
+## v0.3.1 · 历史列表滚动
+- 历史列表容器固定最大高度 380px、内部纵向滚动（overscroll 不穿透），控制条固定在上方不随列表滚走。
+- 控制条右侧显示当前结果条数，便于判断是否被截断。
+- 列表顶部加了细分隔线，与筛选区视觉分开。
+
+## v0.3.0 · 历史视图（2026-12-14）
+
+问题：面板只显示"最近一单"，同一角色连派两单时前一单看不到。
+
+改动：
+- 新增只读接口 `GET /api/waker-board/history?range=today|7d|30d|all&role=&q=&limit=`：
+  合并 status.json 内 history 与按月分片 `history/YYYY-MM.json`，去重后按窗口/角色/关键字过滤，60 秒缓存。
+- 面板新增「历史记录」折叠区：时间范围（今天/7天/30天）、角色筛选、关键字搜索、点行展开（run_id、产物文件名、错误全文）。
+- 契约 v2.1（容错读取）：history 条目新增 `session_title`、`artifacts`；分片文件缺失按"未生成"降级，不影响展示。
+- 导出器侧改造见仓库 dsh-waker-board-src 的 `handoff/B机待办-历史分片-20261214.md`（未改前历史仍只有 status.json 里的 ≤50 条，且无标题）。
+
+回滚：`lib-before-history-20261214/` 为改造前完整副本。
