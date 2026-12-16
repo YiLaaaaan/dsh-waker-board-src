@@ -10,7 +10,6 @@ const { ROOT, readJson } = require('./config');
 
 const STATE_FILE = path.join(ROOT, 'exporter-state.json');
 const LOCK_FILE = path.join(ROOT, 'exporter.lock');
-const STALE_LOCK_MS = 12 * 60 * 60 * 1000; // 超过 12 小时的锁视为残留
 
 function loadState() {
   const raw = readJson(STATE_FILE) || {};
@@ -51,7 +50,8 @@ function readLockInfo() {
 }
 
 /**
- * 单实例锁：wx 独占创建。锁存在且 pid 存活（且未过期）→ 拒绝；否则回收残留锁后重试。
+ * 单实例锁：wx 独占创建。锁存在且 pid 存活 → 拒绝（pid 存活是唯一权威判据，不做时间过期）；
+ * 锁的 pid 已死 → 回收残留锁后重试；readLockInfo 的 age_ms 仅作日志/watchdog 诊断用。
  */
 function acquireLock() {
   for (let i = 0; i < 3; i++) {
@@ -66,7 +66,7 @@ function acquireLock() {
     } catch (e) {
       if (e.code !== 'EEXIST') return { ok: false, reason: '创建锁失败: ' + e.message };
       const cur = readLockInfo();
-      const alive = cur && cur.pid !== process.pid && isAlive(cur.pid) && cur.age_ms < STALE_LOCK_MS;
+      const alive = cur && cur.pid !== process.pid && isAlive(cur.pid);
       if (alive) return { ok: false, reason: '已有实例 pid=' + cur.pid };
       try { fs.unlinkSync(LOCK_FILE); } catch { /* ignore */ }
     }

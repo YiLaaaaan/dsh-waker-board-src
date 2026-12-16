@@ -30,7 +30,8 @@ const lock = acquireLock();
 if (!lock.ok) {
   log('已有实例运行，本进程退出 pid=' + process.pid + ' 原因=' + lock.reason);
   console.log('已有实例运行：' + lock.reason);
-  process.exit(0);
+  // 退出码约定：0=正常退出、3=已有实例（循环入口见 3 直接退出不重试）、1=异常
+  process.exit(3);
 }
 process.on('exit', () => lock.release());
 process.on('SIGINT', () => { log('收到停止信号 pid=' + process.pid); process.exit(0); });
