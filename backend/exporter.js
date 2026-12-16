@@ -19,8 +19,10 @@ const { cliVersion } = require('./lib/cli');
 const { loadState, saveState } = require('./lib/state');
 const { collectLatest } = require('./lib/collect');
 const channels = require('./lib/channels');
+const { syncShards } = require('./lib/history-store');
 const { buildPayload, enforceSize } = require('./lib/contract');
 const { clip } = require('./lib/sanitize');
+const { getAccountUsage } = require('./lib/credits');
 
 const OUT = path.join(ROOT, 'status.json');
 const LOG = path.join(ROOT, 'exporter.log');
@@ -61,6 +63,22 @@ async function main() {
     process.exit(1);
   }
 
+  // v2.1 历史分片：把 30 天历史按月写入仓库 history/YYYY-MM.json（失败只记 warnings）
+  let historyWarnings = [];
+  if (!noPush && rows && !roundError) {
+    try {
+      const res = await syncShards(conf, state.history || [], nowIso);
+      historyWarnings = Array.isArray(res && res.warnings) ? res.warnings : [];
+      if (historyWarnings.length) logLine('history warnings pid=' + process.pid + ' ' + historyWarnings.join(' | ').slice(0, 160));
+    } catch (e) {
+      historyWarnings = ['history: 同步异常 ' + String(e && e.message ? e.message : e).slice(0, 80)];
+    }
+  }
+
+  // 账号额度（account usage --json 只有总量）；取不到不影响主流程
+  let account = { credits: null, source: 'none' };
+  try { account = await getAccountUsage(nowIso); } catch { /* ignore */ }
+
   let payload;
   let text;
   try {
@@ -73,6 +91,8 @@ async function main() {
       roundError: roundError,
       cliVersion: ver,
       durationMs: Date.now() - t0,
+      warnings: historyWarnings,
+      account: account,
     });
     payload.exporter.duration_ms = Date.now() - t0;
     text = enforceSize(payload, conf.options.max_file_bytes || 65536);

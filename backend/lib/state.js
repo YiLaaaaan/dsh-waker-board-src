@@ -21,6 +21,7 @@ function loadState() {
     waiting: raw.waiting && typeof raw.waiting === 'object' && !Array.isArray(raw.waiting) ? raw.waiting : {},
     history: Array.isArray(raw.history) ? raw.history : [],
     trace_cache: raw.trace_cache && typeof raw.trace_cache === 'object' && !Array.isArray(raw.trace_cache) ? raw.trace_cache : {},
+    artifact_cache: raw.artifact_cache && typeof raw.artifact_cache === 'object' && !Array.isArray(raw.artifact_cache) ? raw.artifact_cache : {},
   };
 }
 

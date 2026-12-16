@@ -1,9 +1,8 @@
 @echo off
-rem DSH Waker exporter entry point.
-rem Started by scheduled task DSH-WakerExporter -> wscript.exe start-hidden.vbs -> this file.
-rem Do NOT launch it with cmd directly: node would share the task console and be
-rem killed with 0xC000013A (STATUS_CONTROL_C_EXIT) when that console closes.
-rem Other note: watchdog.cmd may also call this file.
-setlocal
-cd /d "%~dp0"
-node exporter-daemon.js >> daemon.out 2>&1
+rem DSH 派单看板 · B 机导出器守护进程
+rem 崩溃后 30 秒自动重启；停止方法：删除启动项里的 DSH-WakerExporter.vbs 并结束 node 进程
+cd /d E:\dsh_space\waker-status
+:loop
+"C:\Users\14773\AppData\Local\Programs\nodejs\node.exe" "E:\dsh_space\waker-status\exporter-daemon.js"
+timeout /t 30 /nobreak >nul
+goto loop

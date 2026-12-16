@@ -27,7 +27,7 @@ const DEFAULTS = {
   options: {
     summary_enabled: false,
     include_file_changes: true,
-    history_limit: 20,
+    history_limit: 50,
     trace_cache_limit: 50,
     max_file_bytes: 65536,
     session_title_max: 40,

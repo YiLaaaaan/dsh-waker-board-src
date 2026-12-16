@@ -23,7 +23,7 @@ const V1_LATEST = [
 ];
 // v2 新增区块
 const V2_TOP = ['schemaVersion', 'dispatch_no', 'account', 'history'];
-const V2_EXPORTER = ['heartbeat_at', 'pid', 'last_ok_at', 'last_error'];
+const V2_EXPORTER = ['heartbeat_at', 'pid', 'last_ok_at', 'last_error', 'warnings'];
 const V2_LATEST = ['waiting_since', 'error_summary', 'trace'];
 
 const SUMMARY_NOTE = 'CLI 不提供最终回复文本（transcript 加密存本地），看板只能展示状态与产物路径';
@@ -65,7 +65,7 @@ function latestFor(conf, row, waitingSince) {
     duration_ms: Number.isFinite(run.durationMs) ? run.durationMs : null,
     summary: conf.options.summary_enabled ? extractSummary(run) : null,
     summary_note: SUMMARY_NOTE,
-    credits: null,
+    credits: Number.isFinite(row.credits) ? row.credits : null,
     artifacts: Array.isArray(row.artifacts) ? row.artifacts : [],
     // ---- v2 新增字段 ----
     waiting_since: waitingSince || null,
@@ -112,13 +112,17 @@ function buildPayload(args) {
       heartbeat_at: args.nowIso,
       pid: Number(process.env.WAKER_DAEMON_PID) || process.pid,
       last_ok_at: state.last_ok_at,
-      last_error: roundError
-        ? clip(roundError, conf.options.last_error_max)
-        : (state.last_error ? clip(state.last_error, conf.options.last_error_max) : null),
+      // 只回显"本轮"错误：成功轮一律 null，不再沿用 state.last_error。
+      // 旧写法会滞后一轮（B 机 20261213 验收点 2 复验记录）：断 CLI 后恢复轮
+      // 已把 state.last_error 清空并前进 last_ok_at，但 status.json 仍挂上一轮
+      // 的 CLI_NOT_FOUND，看板多红一分钟。推送失败等非采集错误仍落 state.last_error
+      // 与 exporter.log 可供排查；看板对"推送断了"的可见性由 heartbeat_at 变旧兜底。
+      last_error: roundError ? clip(roundError, conf.options.last_error_max) : null,
+      warnings: Array.isArray(args.warnings) ? args.warnings : [],
     },
     wakers,
-    account: { credits: null, source: 'none' },
-    history: Array.isArray(state.history) ? state.history.slice(0, conf.options.history_limit || 20) : [],
+    account: args.account || { credits: null, source: 'none' },
+    history: Array.isArray(state.history) ? state.history.slice(0, conf.options.history_limit || 50) : [],
   };
 }
 
