@@ -69,6 +69,21 @@ async function main() {
 }
 
 function start() {
+  // 2026-12-16 修正：原实现 spawn('cmd.exe', ['/c', run-daemon.cmd], {detached,windowsHide})
+  // 在 Windows 上 detached 会让子进程新建可见控制台（用户看到黑色 node 窗口）。
+  // 改为经 start-hidden.vbs（wscript 窗口参数 0）拉起，与计划任务启动路径一致、无窗口。
+  const launcher = path.join(ROOT, 'start-hidden.vbs');
+  if (fs.existsSync(launcher)) {
+    const child = spawn('wscript.exe', [launcher], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      cwd: ROOT,
+    });
+    child.unref();
+    log('已拉起导出器 daemon（wscript start-hidden.vbs）');
+    return;
+  }
   const child = spawn('cmd.exe', ['/c', path.join(ROOT, 'run-daemon.cmd')], {
     detached: true,
     stdio: 'ignore',

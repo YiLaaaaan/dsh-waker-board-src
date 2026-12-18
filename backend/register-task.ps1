@@ -2,17 +2,18 @@
 # 高危操作确认书（必读）
 # ------------------------------------------------------------
 # 本脚本会创建/覆盖 2 个 Windows 计划任务（修改系统调度配置）：
-#   1) DSH-WakerExporter          —— 用户登录触发，经 wscript 隐藏启动 run-daemon.cmd（常驻）
+#   1) DSH-WakerExporter          —— 登录 + 开机触发，经 wscript 隐藏启动 run-daemon.cmd（常驻）
 #   2) DSH-WakerExporter-Watchdog —— 每 5 分钟一次性触发，看门狗检活并拉起（watchdog.cmd）
-#
-# ⚠ 为什么用 wscript 而不是直接 cmd：
-#   实测（2026-12-10）任务动作为 cmd.exe 时，node 与任务外壳共享控制台，
-#   控制台一旦被关闭（关窗口/父进程退出），node 收到 0xC000013A 被连带杀死。
-#   wscript 启动的 cmd 独占隐藏控制台，父进程退出不再连坐。
-#   ⚠ start-hidden.vbs 必须与本脚本同目录。
 #
 # ⚠ 必须由用户当面确认后、由用户本人在【提权 PowerShell】中执行。
 # ⚠ 禁止无人值守自动运行；B 机 DSH 只负责转交本脚本，不得代为执行。
+#
+# 变更（2026-12-18）：
+#   - 两个任务统一为普通权限（RunLevel Limited）+ 当前用户 + Interactive（仅用户登录时运行）
+#   - 任务2 看门狗改用 schtasks /SC MINUTE /MO 5 注册（原 Register-ScheduledTask +
+#     RepetitionDuration=MaxValue 会注册后任务消失）；不再加 /RL HIGHEST
+#   - 任务1 自带 Logon + Boot 双触发（不再需要包装脚本）
+#   - 自检改为：任务存在 + State Ready、NextRun 非空（看门狗）、LastTaskResult=0 才打印 OK
 #
 # 卸载：
 #   Unregister-ScheduledTask -TaskName DSH-WakerExporter -Confirm:$false
@@ -39,13 +40,15 @@ Set-Content -Path $out -Value ('开始 ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:s
 $user = "$env:USERDOMAIN\$env:USERNAME"
 
 try {
-    # ---------- 任务 1：登录触发（常驻） ----------
+    # ---------- 任务 1：登录 + 开机触发（常驻，普通权限） ----------
     $t1 = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $tBoot = New-ScheduledTaskTrigger -AtStartup
     $s1 = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
         -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
         -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    $p1 = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+    # 普通权限（Limited）：不能继续用 Highest——看门狗要能结束并重启 daemon，两者必须同档
+    $p1 = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     # 隐藏启动器：node 独占隐藏控制台，避免父控制台关闭时把导出器连带杀死
     # （2026-12-10 实测：任务动作为 cmd.exe 时，控制台被关 → 0xC000013A，进程消失）
     $vbsPath = Join-Path $root 'start-hidden.vbs'
@@ -55,54 +58,56 @@ try {
     $a1 = New-ScheduledTaskAction -Execute 'C:\Windows\System32\wscript.exe' `
         -Argument ('"' + $vbsPath + '"') `
         -WorkingDirectory $root
-    Register-ScheduledTask -TaskName 'DSH-WakerExporter' -Action $a1 -Trigger $t1 `
+    Register-ScheduledTask -TaskName 'DSH-WakerExporter' -Action $a1 -Trigger @($t1, $tBoot) `
         -Settings $s1 -Principal $p1 -Force `
-        -Description 'DSH 派单看板 B 机 status.json 导出器常驻（登录触发；wscript 隐藏启动，避免控制台连坐）' | Out-Null
-    W '任务1 DSH-WakerExporter 已注册（登录触发）'
+        -Description 'DSH 派单看板 B 机 status.json 导出器常驻（登录+开机触发；普通权限；wscript 隐藏启动）' | Out-Null
+    W '任务1 DSH-WakerExporter 已注册（登录+开机触发，普通权限）'
 
-    # ---------- 任务 2：每 5 分钟一次性触发（看门狗） ----------
-    # 先尝试 PS 原生一次性触发+重复间隔；低版本兼容性差时降级 schtasks 分钟计划
-    $ok2 = $false
-    try {
-        $t2 = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) `
-            -RepetitionInterval (New-TimeSpan -Minutes 5) `
-            -RepetitionDuration ([TimeSpan]::MaxValue)
-        $ok2 = $true
-    } catch {
-        try {
-            $t2 = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) `
-                -RepetitionInterval (New-TimeSpan -Minutes 5)
-            $ok2 = $true
-        } catch { $ok2 = $false }
+    # ---------- 任务 2：每 5 分钟检活（schtasks 注册，普通权限） ----------
+    $wd = Join-Path $root 'watchdog.cmd'
+    if (-not (Test-Path $wd)) {
+        throw ('缺少看门狗脚本：' + $wd)
     }
-    $s2 = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes 4) `
-        -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    $a2 = New-ScheduledTaskAction -Execute 'cmd.exe' `
-        -Argument ('/c "' + (Join-Path $root 'watchdog.cmd') + '"') `
-        -WorkingDirectory $root
-    if ($ok2) {
-        Register-ScheduledTask -TaskName 'DSH-WakerExporter-Watchdog' -Action $a2 -Trigger $t2 `
-            -Settings $s2 -Principal $p1 -Force `
-            -Description 'DSH 派单看板导出器看门狗（每 5 分钟检活，死则拉起）' | Out-Null
-        W '任务2 DSH-WakerExporter-Watchdog 已注册（一次性触发+每5分钟重复）'
-    } else {
-        $tr = '/TR "\"' + (Join-Path $root 'watchdog.cmd') + '\""'
-        $cmd = 'schtasks /Create /F /TN "DSH-WakerExporter-Watchdog" /SC MINUTE /MO 5 /RL HIGHEST ' + $tr
-        Invoke-Expression $cmd | Out-Null
-        W '任务2 DSH-WakerExporter-Watchdog 已注册（schtasks 分钟计划，每5分钟）'
+    $tr = 'cmd /c ' + $wd
+    & schtasks.exe /Delete /TN 'DSH-WakerExporter-Watchdog' /F 2>$null | Out-Null
+    & schtasks.exe /Create /F /TN 'DSH-WakerExporter-Watchdog' /TR $tr /SC MINUTE /MO 5 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw ('schtasks 创建看门狗失败 exit=' + $LASTEXITCODE)
     }
+    W '任务2 DSH-WakerExporter-Watchdog 已注册（schtasks 每5分钟，普通权限）'
 
     # ---------- 启动并核验 ----------
     Start-ScheduledTask -TaskName 'DSH-WakerExporter'
-    Start-ScheduledTask -TaskName 'DSH-WakerExporter-Watchdog'
-    Start-Sleep -Seconds 3
+    & schtasks.exe /Run /TN 'DSH-WakerExporter-Watchdog' | Out-Null
+    Start-Sleep -Seconds 5
+
+    $fail = $false
     foreach ($n in @('DSH-WakerExporter', 'DSH-WakerExporter-Watchdog')) {
-        $t = Get-ScheduledTask -TaskName $n
+        $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
+        if (-not $t) {
+            W ('自检失败：任务不存在 ' + $n)
+            $fail = $true
+            continue
+        }
         $i = Get-ScheduledTaskInfo -TaskName $n
-        W ($n + ' 状态=' + $t.State + ' 上次结果=' + $i.LastTaskResult)
+        W ($n + ' 状态=' + $t.State + ' RunLevel=' + $t.Principal.RunLevel + ' 登录方式=' + $t.Principal.LogonType + ' 上次结果=' + $i.LastTaskResult + ' 下次运行=' + $i.NextRunTime)
+        if ($t.State -ne 'Ready' -and $t.State -ne 'Running') {
+            W ('自检失败：状态异常 ' + $n + ' ' + $t.State)
+            $fail = $true
+        }
+        if ($n -eq 'DSH-WakerExporter-Watchdog' -and -not $i.NextRunTime) {
+            W '自检失败：看门狗 NextRunTime 为空'
+            $fail = $true
+        }
+        if ($i.LastTaskResult -ne 0) {
+            W ('自检失败：LastTaskResult≠0 ' + $n + ' = ' + $i.LastTaskResult)
+            $fail = $true
+        }
     }
-    W 'OK：双计划任务已就绪。'
+    if ($fail) {
+        throw '自检未通过（见上）'
+    }
+    W 'OK：双计划任务已就绪（普通权限，登录+开机触发 + 每5分钟看门狗）。'
     W '验证看门狗：结束导出器 node 进程，5 分钟内 exporter.log 应出现 [watchdog] 已拉起 记录（结果写 SMOKE.md）。'
 } catch {
     W ('失败: ' + $_.Exception.Message)
