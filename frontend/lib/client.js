@@ -131,6 +131,29 @@ function fmtDuration(ms) {
   return Math.floor(ms / 60000) + 'm' + Math.round((ms % 60000) / 1000) + 's';
 }
 
+function fmtCredits(v) {
+  if (v == null || v === '') return '';
+  var n = Number(v);
+  if (!isFinite(n)) return '';
+  return n.toFixed(2);
+}
+
+function fmtQuotaText(account) {
+  if (!account) return '-';
+  var rem = account.remaining != null ? account.remaining : (account.credits != null ? account.credits : null);
+  var total = account.total != null ? account.total : null;
+  var used = account.used != null ? account.used : null;
+  if (rem == null && total == null && used == null) return '未知';
+  if (total == null && used == null) return rem != null ? String(rem) : '未知';
+  var s = '剩余 ' + (rem != null ? String(rem) : '?');
+  if (total != null) s += ' / ' + total;
+  var extras = [];
+  if (used != null) extras.push('已用 ' + used);
+  if (used != null && total != null && total > 0) extras.push(Math.round((used / total) * 100) + '%');
+  if (extras.length) s += '（' + extras.join('，') + '）';
+  return s;
+}
+
 function elapsedMin(iso) {
   if (!iso) return null;
   var t = new Date(iso).getTime();
@@ -384,6 +407,7 @@ function LatestCard(props) {
   var urgeText = w.urge_text || safePick(w, 'urge_text');
   var dispatch = w.dispatch && typeof w.dispatch === 'object' ? w.dispatch : null;
   var runId = w.run_id || safePick(w, 'run_id');
+  var creditsVal = safePick(w, 'credits');
   var roleLabel = roleLabelOf(w.role);
   var elapsed = runState === 'running' ? elapsedMin(startedAt) : null;
 
@@ -451,6 +475,7 @@ function LatestCard(props) {
     h(TraceBar, { trace: trace, durationMs: dur, state: runState }),
     h(MetaLine, { label: '派单号' }, h('code', { style: CHIP }, runId ? String(runId) : '-')),
     h(MetaLine, { label: '派单' }, dispNodes),
+    h(MetaLine, { label: 'Credits' }, creditsVal != null ? (fmtCredits(creditsVal) + ' Credits') : '-'),
     h(MetaLine, { label: '产物' }, artNodes),
     h(MetaLine, { label: '摘要' },
       summary ? String(summary) : (info.offline ? '-' : 'B机不可提供')
@@ -470,6 +495,7 @@ function ConnCard(props) {
   rows.push({ k: '主机', v: ex.host || '-' });
   rows.push({ k: '版本 / CLI', v: (ex.version ? 'v' + ex.version : '-') + ' · ' + (ex.cli || '-') });
   rows.push({ k: '数据通道', v: props.channelText || '-' });
+  rows.push({ k: '账户额度', v: props.account ? fmtQuotaText(props.account) : '-' });
   return h('div', { style: CARD },
     h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 } },
       h('span', { style: { fontSize: 12, fontWeight: 600, color: MUTED.color, letterSpacing: '0.03em' } }, '连接状态'),
@@ -566,7 +592,7 @@ function WakerStrip(props) {
 function BoardFoot(props) {
   var snap = props.snap;
   var account = snap && snap.account ? snap.account : null;
-  var credits = account && account.credits != null ? String(account.credits) : (account ? '未知' : '-');
+  var accountText = fmtQuotaText(account);
   var source = account ? (account.source === 'official' ? '官方接口' : '不可用（个人版接口未落地）') : '-';
   var schema = snap && snap.schemaVersion != null ? 'v' + snap.schemaVersion : '-';
   var viewTime = '-';
@@ -577,7 +603,7 @@ function BoardFoot(props) {
     '本视图取回于 ' + viewTime,
     '宿主轮询于 ' + (props.fetchedAt ? fmtTime(props.fetchedAt) : '-'),
     '契约 ' + schema,
-    '额度: ' + credits + ' · 来源: ' + source
+    '额度: ' + accountText + ' · 来源: ' + source
   ];
   return h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px 14px', flexWrap: 'wrap', fontSize: 12, color: MUTED.color, padding: '2px 2px 0' } },
     texts.map(function (txt, i) { return h('span', { key: String(i) }, txt); })
@@ -615,7 +641,9 @@ function HistoryRow(props) {
   var title = e.session_title || e.run_id || '（无标题）';
   var timeLabel = e.finished_at ? fmtDateShort(e.finished_at) : '完成时间 -';
   var durLabel = e.total_ms != null ? (fmtDuration(e.total_ms) || '-') : '-';
+  var creditsText = fmtCredits(e.credits);
   var metaParts = [timeLabel, durLabel];
+  if (creditsText) metaParts.push(creditsText + ' Credits');
   if (e.state === 'done') {
     metaParts.push(arts.length ? '产物 ' + arts.length : '无产物');
   } else if (e.error_summary) {
@@ -647,6 +675,7 @@ function HistoryRow(props) {
       e.started_at ? h(HistDetailRow, { k: '开始时间' }, fmtFullDateTime(e.started_at)) : null,
       h(HistDetailRow, { k: '完成时间' }, fmtFullDateTime(e.finished_at)),
       h(HistDetailRow, { k: '耗时' }, e.total_ms != null ? (fmtDuration(e.total_ms) + '（' + Math.round(e.total_ms / 1000) + ' 秒）') : '-'),
+      h(HistDetailRow, { k: 'Credits' }, creditsText ? (creditsText + ' Credits') : '-'),
       h(HistDetailRow, { k: '状态' }, h('span', { style: { color: status.color, fontWeight: 600 } }, status.label)),
       h(HistDetailRow, { k: '产物' }, artList),
       errNode !== null ? h(HistDetailRow, { k: '错误' }, errNode) : null
@@ -1731,7 +1760,7 @@ function WakerBoardPanel() {
       var bodyFetchedAt = (view.body && view.body.fetched_at) ? view.body.fetched_at : null;
       mainChildren.push(h('div', { key: 'cards', style: { display: 'grid', gridTemplateColumns: narrow ? 'minmax(0, 1fr)' : 'minmax(0, 1.4fr) minmax(0, 0.8fr)', gap: 12, alignItems: 'start', marginBottom: 12, minWidth: 0, flex: '0 0 auto' } },
         h(LatestCard, { w: activeWaker, snapExists: Boolean(snap), forceOffline: exporterOffline }),
-        h(ConnCard, { exporter: exporter, fetchedAt: bodyFetchedAt || viewT, channelText: channelText, onOpenSettings: openSettings })
+        h(ConnCard, { exporter: exporter, fetchedAt: bodyFetchedAt || viewT, channelText: channelText, account: snap && snap.account ? snap.account : null, onOpenSettings: openSettings })
       ));
       mainChildren.push(h('div', { key: 'hist', style: { flex: '1 0 auto', display: 'flex', flexDirection: 'column', marginBottom: 12, minWidth: 0 } },
         h(HistorySection, { role: activeRole, roleLabel: activeRole ? roleLabelOf(activeRole) : '', reloadSeq: histSeq, narrow: narrow })

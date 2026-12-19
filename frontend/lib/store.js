@@ -159,12 +159,13 @@ export function decorateHistory(raw, limit = 10) {
       state: e.state,
       finished_at: str(e.finished_at),
       total_ms: num(e.total_ms),
+      credits: num(e.credits),
       error_summary: clip(e.error_summary, SUMMARY_MAX),
       _t: Date.parse(e.finished_at) || 0,
     }))
     .sort((a, b) => b._t - a._t)
     .slice(0, Math.max(0, limit))
-    .map((e) => ({ run_id: e.run_id, role: e.role, state: e.state, finished_at: e.finished_at, total_ms: e.total_ms, error_summary: e.error_summary }));
+    .map((e) => ({ run_id: e.run_id, role: e.role, state: e.state, finished_at: e.finished_at, total_ms: e.total_ms, credits: e.credits, error_summary: e.error_summary }));
 }
 
 // ---------- 历史（契约 v2.1）：时间窗口 / 分片合并 / 筛选 ----------
@@ -236,6 +237,7 @@ export function normalizeHistoryItem(e) {
     session_title: clip(e.session_title, 120),
     finished_at: finished,
     total_ms: num(e.total_ms),
+    credits: num(e.credits),
     error_summary: clip(e.error_summary, SUMMARY_MAX),
     artifacts: artNames(e.artifacts),
     _t: Date.parse(finished || '') || 0,
@@ -275,6 +277,7 @@ export function mergeHistory(list, opts = {}) {
     session_title: it.session_title,
     finished_at: it.finished_at,
     total_ms: it.total_ms,
+    credits: it.credits,
     error_summary: it.error_summary,
     artifacts: it.artifacts,
   }));
@@ -297,7 +300,16 @@ export function summarizeHistory(items) {
 // account：契约 source=official|none；credits 允许 null。
 export function decorateAccount(raw) {
   const a = isObj(raw && raw.account) ? raw.account : {};
-  return { credits: num(a.credits), source: a.source === 'official' ? 'official' : 'none' };
+  return {
+    credits: num(a.credits),
+    source: a.source === 'official' ? 'official' : 'none',
+    total: num(a.total),
+    used: num(a.used),
+    remaining: num(a.remaining),
+    unit: str(a.unit) || 'credits',
+    percentage: num(a.percentage),
+    updated_at: str(a.updated_at) || null,
+  };
 }
 
 // dispatch-log.jsonl 文本 + 看板状态 → 对齐视图：按 role 取最近一次派单（v1 逻辑原样保留，log 可空）。

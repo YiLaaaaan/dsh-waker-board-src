@@ -138,3 +138,12 @@ DSH 双面包插件：B 机 Waker 派单看板。宿主半边按通道定时轮�
 - 导出器侧改造见仓库 dsh-waker-board-src 的 `handoff/B机待办-历史分片-20261214.md`（未改前历史仍只有 status.json 里的 ≤50 条，且无标题）。
 
 回滚：`lib-before-history-20261214/` 为改造前完整副本。
+
+## v0.4.1 · B2 Credits 与额度明细（2026-12-18）
+
+- 最新派单卡：新增「Credits」行，显示本单消耗（取自 status.json 的 latest.credits，两位小数；无记录显示 -）。
+- 历史记录：行摘要追加「NN.NN Credits」，展开明细新增「Credits」行（取自 history[].credits；缺省显示 -）。
+- 连接状态卡：新增「账户额度」行，显示「剩余 X / 总量 Y（已用 Z，P%）」；页脚额度行同步为「额度: 剩余 X / 总量 Y（已用 Z，P%） · 来源: …」，旧数据只有 credits 时回退为「额度: 795」。
+- 后端：lib/store.js 的 decorateAccount 保留 total/used/remaining/unit/percentage/updated_at；normalizeHistoryItem/mergeHistory/decorateHistory 透传 credits。
+- 已知边界：B 的 status.json 内 history（≤50 条）含 credits，当前 30 天全部可显示；超过 50 条后更早的月分片若未写 credits，会显示 -，需 B 侧 history-store 补字段。
+- 回滚：lib-before-b2-20261218/ 保存改前 store.js、client.js、package.json、README.md；后端字段改动需重启 DSH 生效。
