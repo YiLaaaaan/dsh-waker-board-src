@@ -65,10 +65,15 @@ try {
 
     # ---------- 任务 2：每 5 分钟检活（schtasks 注册，普通权限） ----------
     $wd = Join-Path $root 'watchdog.cmd'
+    $wdVbs = Join-Path $root 'start-watchdog-hidden.vbs'
     if (-not (Test-Path $wd)) {
         throw ('缺少看门狗脚本：' + $wd)
     }
-    $tr = 'cmd /c ' + $wd
+    if (-not (Test-Path $wdVbs)) {
+        throw ('缺少看门狗隐藏启动器：' + $wdVbs)
+    }
+    # 经 wscript 隐藏启动：任务动作为 cmd 会在交互会话弹出 Windows Terminal 窗口（每 5 分钟闪一次）
+    $tr = 'wscript.exe ' + $wdVbs
     & schtasks.exe /Delete /TN 'DSH-WakerExporter-Watchdog' /F 2>$null | Out-Null
     & schtasks.exe /Create /F /TN 'DSH-WakerExporter-Watchdog' /TR $tr /SC MINUTE /MO 5 | Out-Null
     if ($LASTEXITCODE -ne 0) {
