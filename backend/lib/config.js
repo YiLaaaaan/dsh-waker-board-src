@@ -24,6 +24,13 @@ const DEFAULTS = {
   // 相对部署目录的默认值；生产部署应在 config.json 中显式配置
   registry: path.join(ROOT, 'wakers.json'),
   channel: { type: 'none' },
+  localPush: {
+    enabled: false,
+    url: '',
+    tokenFile: '',
+    timeoutMs: 8000,
+    retries: 1,
+  },
   options: {
     summary_enabled: false,
     include_file_changes: true,
@@ -48,6 +55,7 @@ function load() {
   const cfg = {
     registry: DEFAULTS.registry,
     channel: Object.assign({}, DEFAULTS.channel),
+    localPush: Object.assign({}, DEFAULTS.localPush),
     options: Object.assign({}, DEFAULTS.options),
   };
   const c = readJson(CONFIG_FILE);
@@ -59,6 +67,7 @@ function load() {
   if (c) {
     if (typeof c.registry === 'string' && c.registry) cfg.registry = c.registry;
     if (isObj(c.channel)) cfg.channel = Object.assign(cfg.channel, c.channel);
+    if (isObj(c.localPush)) cfg.localPush = Object.assign(cfg.localPush, c.localPush);
     if (isObj(c.options)) cfg.options = Object.assign(cfg.options, c.options);
   } else {
     // v1 兼容：沿用旧 channel.json；其中令牌相关字段在运行时由配置注入解析
@@ -66,6 +75,8 @@ function load() {
     if (legacy && legacy.type) cfg.channel = Object.assign(cfg.channel, legacy);
   }
   if (process.env.WAKER_CHANNEL_TYPE) cfg.channel.type = process.env.WAKER_CHANNEL_TYPE;
+  // 强制关闭本地状态通道（测试/回滚用）；其余值不改变配置
+  if (String(process.env.WAKER_LOCAL_PUSH || '').trim().toLowerCase() === 'off') cfg.localPush.enabled = false;
   return cfg;
 }
 

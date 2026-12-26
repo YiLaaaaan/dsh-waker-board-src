@@ -148,6 +148,24 @@ findstr /n "waiting_input" lib\collect.js
 |---|---|---|
 | waiting_input 出现位置 | 仅出现在注释与 `requires_action` 主信号说明中；**不存在** waiting_input→waiting_human 的映射分支 | 【待填】 |
 
+## 用例 8：localPush 本地状态通道双写（2026-12-26 新增；A 接收端就绪 + 令牌拷入后联调）
+
+前提：`config.json` 已有 `localPush`（enabled=true、url=`http://100.70.230.115:19920/status`、tokenFile=`E:/dsh_space/waker-status/local-push-token.txt`、timeoutMs=8000、retries=1），`channel` 仍为 github；A 端 bind + 防火墙 + 令牌已就绪。
+
+```bat
+node exporter.js --once
+findstr /n "双写结果 推送结果" exporter.log
+```
+
+| 检查项 | 期望 | 实测结果 |
+|---|---|---|
+| 双路成功 | 日志 `双写结果 github=ok,local=ok`；`推送结果 … ok [github=ok,local=ok]` | 【待填】 |
+| 错令牌（临时用 WAKER_LOCAL_PUSH_TOKEN=wrong） | `local=fail(HTTP 401)`、`github=ok`；整体 ok，dispatch_no 正常推进 | 【待填】 |
+| A 停/不可达 | `local=fail(超时/异常)`、`github=ok`；整体 ok，下一轮不阻塞，轮次耗时记录 | 【待填】 |
+| 两路都失败（可选：临时错 GitHub 令牌 + 停 A） | 整体 `fail(…,local=…)`；`state.last_error` 非空；dispatch_no 不推进；恢复后下一轮 ok | 【待填】 |
+| 日志脱敏 | exporter.log 无 token（grep 64 位 hex 或已知前缀） | 【待填】 |
+| 无 localPush 旧行为 | 去掉 localPush 配置后推送结果与旧版一致（skip/fail 语义不变） | 【待填】 |
+
 ## 回滚指引
 
 1. 禁用/删除新任务（需用户确认）：
@@ -168,3 +186,4 @@ findstr /n "waiting_input" lib\collect.js
 | 5 杀进程 5 分钟拉起 | 【待填】 | |
 | 6 Gitee 冒烟 | 【待填】 | 仅 Gitee 通道时 |
 | 7 requires_action 判定 | 【待填】 | 7.1 五项输出一致；B 用例必须不是 waiting_human；7.3 无映射残留 |
+| 8 localPush 双写 | 【待填】 | 2026-12-26 新增；成功/错令牌/停 A/两路失败/脱敏 |

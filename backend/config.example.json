@@ -8,6 +8,13 @@
     "path": "status.json",
     "tokenEnv": "GITHUB_TOKEN"
   },
+  "localPush": {
+    "enabled": false,
+    "url": "http://<A_Tailscale_IP>:19920/status",
+    "tokenFile": "E:\\dsh_space\\waker-status\\local-push-token.txt",
+    "timeoutMs": 8000,
+    "retries": 1
+  },
   "options": {
     "summary_enabled": false,
     "include_file_changes": true,

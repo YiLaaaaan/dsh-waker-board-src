@@ -4,6 +4,7 @@
 > 目标机：B 机 `E:\dsh_space\waker-status\`（v1 单文件 Node 导出器升级）
 > 本目录 `exporter-v2\` 为完整交付包；**本包只写代码与脚本，未注册任何计划任务、未执行任何脚本**。
 > 二轮整改批次：P1-1（无记录角色 latest:null）、P2-1（仓根 contract-v2.md）、P3-2（尺寸边界）、P3-3（路径可移植）、P3-4（冒烟结果脱敏）、P3-5（daemon 异常退出）、敏感清理（文档不含 automation 触发器值）。
+> 2026-12-26 增补：`localPush`（http-push 本地状态通道，Tailscale 反向推送，与 GitHub 双写）——配置与语义见 §2.2；`config.example.json` 已含示例。
 
 ## 1. 文件清单与执行者
 
@@ -13,14 +14,14 @@
 | `exporter-daemon.js` | 常驻外壳：单实例文件锁 + 失败指数退避 60s→240s 封顶；每轮日志以 `started pid=` 开头；未捕获异常记日志后退出（交计划任务/watchdog 拉起） | B 机 DSH（部署后由计划任务拉起） |
 | `watchdog.js` | 看门狗：检活（锁 pid + 心跳），死/挂死则重启 | B 机 DSH（由 5 分钟计划任务经 watchdog.cmd 调用） |
 | `validate.js` | 契约 v2 自验（v1 字段齐全——latest 允许 null、六态、长度、大小、无凭据字面量） | B 机 DSH（`node validate.js`） |
-| `lib/config.js` | 配置加载：WAKER_EXPORTER_CONFIG > config.json > channel.json（v1 兼容）> 默认值 | 无独立执行（被引用） |
+| `lib/config.js` | 配置加载：WAKER_EXPORTER_CONFIG > config.json > channel.json（v1 兼容）> 默认值；含 `localPush` 默认与 `WAKER_LOCAL_PUSH=off` 强制关闭 | 无独立执行（被引用） |
 | `lib/cli.js` | qoderwake-cn CLI 封装与 JSON 解析；CLI 定位支持 QODERWAKE_CLI 覆盖 | 无独立执行（被引用） |
 | `lib/sanitize.js` | 脱敏截断：凭据打码、绝对路径转文件名、100 字硬截断 | 无独立执行（被引用） |
 | `lib/state.js` | 状态持久化（dispatch_no/waiting/history/trace 缓存）+ 单实例文件锁 | 无独立执行（被引用） |
 | `lib/collect.js` | 采集：runs/sessions/待审批（v1 源）+ artifacts + trace 四段耗时 + 失败原因 | 无独立执行（被引用） |
 | `lib/contract.js` | 契约 v2 组装、v1 字段常量、尺寸控制（<64KB；无记录角色 latest:null） | 无独立执行（被引用） |
-| `lib/channels.js` | 通道抽象：github / gitee / none；令牌由配置注入 | 无独立执行（被引用） |
-| `config.example.json` | 配置模板（**无凭据**，令牌只写环境变量名） | B 机 DSH（复制为 config.json 后填仓库名） |
+| `lib/channels.js` | 通道抽象：github / gitee / none；可叠加 `localPush`（http-push 本地状态通道，双写）；令牌由配置/本地令牌文件注入 | 无独立执行（被引用） |
+| `config.example.json` | 配置模板（**无凭据**，令牌只写环境变量名或文件路径） | B 机 DSH（复制为 config.json 后填仓库名） |
 | `run-daemon.cmd` | 计划任务入口（常驻） | 被计划任务调用 |
 | `watchdog.cmd` | 计划任务入口（看门狗） | 被计划任务调用 |
 | `smoke-gitee.ps1` | Gitee 15 分钟冒烟：建仓 → PUT → GET 回读校验；结果写入前统一 redact access_token（P3-4） | **B 机 DSH**（手动执行） |
@@ -52,6 +53,8 @@
 | `WAKER_EXPORTER_CONFIG` | 整份配置文件路径（建议绝对路径） | 读部署目录下 `config.json` |
 | `WAKER_STATUS_DIR` | 部署根目录（status.json / 日志所在目录） | 本包 `lib/` 的上级目录 |
 | `WAKER_CHANNEL_TYPE` | 覆盖通道类型 | 取配置文件值 |
+| `WAKER_LOCAL_PUSH` | 值为 `off` 时强制关闭本地状态通道（测试/回滚） | 取 `config.localPush.enabled` |
+| `WAKER_LOCAL_PUSH_TOKEN` | 覆盖本地状态通道令牌（可选，仅测试用） | 读 `localPush.tokenFile` 文件 |
 
 `registry` 默认值为部署目录下 `wakers.json`；生产部署请在 `config.json` 中显式配置。显式指定 `WAKER_EXPORTER_CONFIG` 但文件缺失/非法 JSON 时，导出器会直接报错退出（不静默回落默认值）。
 
@@ -75,6 +78,29 @@ Gitee 通道配置示例（config.json，**不含令牌**）：
 1. 环境变量 `tokenEnv` 指定的变量名（推荐，如 `GITHUB_TOKEN` / `GITEE_TOKEN`）；
 2. 环境变量 `tokenFileEnv` 指定的变量名，其值为令牌文件路径（路径只在运行时注入）；
 3. 兼容 v1：旧配置的 `token_file` 字段（值在运行时读取，不写入任何产出文件）。
+
+### 2.2 本地状态通道 `localPush`（http-push，B 端；2026-12-26 增补）
+
+用途：B 机把 `status.json` 原文经 Tailscale 反向推送到 A 机接收端（`http://<A_Tailscale_IP>:19920/status`，POST，Bearer Token），与现有 GitHub/Gitee 通道**同时双写**；B 不开入站端口、不改防火墙。
+
+配置示例（`config.json`，**不含令牌值**，只填路径）：
+
+```json
+"localPush": {
+  "enabled": true,
+  "url": "http://<A_Tailscale_IP>:19920/status",
+  "tokenFile": "E:\\dsh_space\\waker-status\\local-push-token.txt",
+  "timeoutMs": 8000,
+  "retries": 1
+}
+```
+
+- **令牌**：A 机生成（32 字节随机 hex，64 字符）后由用户手动拷贝到 B 机 `local-push-token.txt`；配置只填路径；不进聊天/仓库/日志。文件缺失 → 该路 `fail(no-token)`，不影响 GitHub 通道。`WAKER_LOCAL_PUSH_TOKEN` 仅作测试用覆盖。
+- **双写语义**：`channels.push()` 同时执行主通道（`channel`，当前 GitHub）与本地通道；任一路 `ok` → 整体返回 `ok`（日志 `[channel] 双写结果 github=ok,local=ok`，exporter 日志/console 追加 `[github=…,local=…]`）；单路失败只记录告警、不把该轮判失败；**两路都失败**才整体返回 `fail(github=…,local=…)` 并由 exporter 写入 `state.last_error`。`dispatch_no` 仍只在整体成功轮推进；`history` 月分片继续只走 GitHub，不受 `localPush` 影响。
+- **超时/重试**：每次尝试 8s 超时（`timeoutMs`）；`retries=1` 即最多重试 1 次（最多 2 次尝试，间隔 300ms）；HTTP 4xx（如 400/401/413）不重试，5xx 与网络异常/超时重试。失败不阻塞下一轮。
+- **日志脱敏**：本地通道只记 HTTP 状态码与异常摘要（错误码/名称），不记 URL、token、请求体/响应体。`push` 返回值与旧行为兼容（未启用 `localPush` 时完全走旧逻辑）。
+- **回滚**：`config.json` 的 `localPush.enabled` 改 `false`（下一轮生效），或设环境变量 `WAKER_LOCAL_PUSH=off`；改配置前备份为 `config.json.bak-before-localpush-20261226`；代码文件回滚可还原对应 `.bak-before-localpush-20261226` 备份。token 文件可保留供再次启用。
+- **验收**：见 `SMOKE.md` 用例 8（A 就绪后联调）；在没有 A 接收端/令牌时，`local=fail(...)`、`github=ok` 仍应整体 `ok`。
 
 ## 3. 契约 v2 映射与 v1 字段保留证据
 
@@ -151,7 +177,7 @@ Gitee 通道配置示例（config.json，**不含令牌**）：
 - **输出脱敏**：`summary / error_summary / last_error / session_title` 统一经 `scrub()+clip()`——凭据打码、Windows/Unix 绝对路径转文件名、长度硬截断。
 - **结果文件脱敏（P3-4）**：`smoke-gitee.ps1` 的统一写日志函数在落盘/回显前执行 `access_token` 参数替换为 `<REDACTED>`，异常文本不泄漏令牌。
 - **六态枚举冻结**：`lib/contract.js#SIX_STATES` 唯一定义，其它代码不新增任何状态值；无记录以 `latest:null` 表达（v1 兼容，P1-1）。
-- **只读原则**：所有 CLI 调用均为查询类（runs/list/artifacts/trace/inspect），不派单、不点确认、不改远端数据（唯一写操作是对目标仓 status.json 的 Contents PUT）。
+- **只读原则**：所有 CLI 调用均为查询类（runs/list/artifacts/trace/inspect），不派单、不点确认、不改远端数据（写操作仅限：对目标仓 status.json 的 Contents PUT，以及显式启用 `localPush` 时向 A 接收端 POST status.json）。
 - **本包未执行**：未注册计划任务、未运行 smoke、未做任何 git 操作（按派单要求由 B 机 DSH/用户执行）。
 
 ## 5. 假设与未验证（不写成结论的部分）
@@ -163,6 +189,7 @@ Gitee 通道配置示例（config.json，**不含令牌**）：
 5. **失败原因字段来源**：优先 `automation inspect run --format json`；若该命令在现网版本不可用，`error_summary` 保持 null（不中断导出）。
 6. **单轮耗时**：trace/artifacts 增加每角色 CLI 查询，预计单轮 +5~10 秒（60 秒周期内可容纳，**未实测**；终态 run 的 trace 已有本地缓存，重复轮次不再查）。
 7. **QODERWAKE_CLI 生效时机**：在进程启动时读取（计划任务/命令行需在启动前设置）；运行中修改环境变量不影响已启动进程。
+8. **localPush 端到端未实测**：2026-12-26 代码已实现并单测；真实 A 接收端（A 侧步骤 1）就绪并拷入令牌后，按 SMOKE.md 用例 8 联调验证成功/错令牌/停 A/轮次耗时。
 
 ## 6. 风险点
 
@@ -175,6 +202,7 @@ Gitee 通道配置示例（config.json，**不含令牌**）：
 | 进程异常 | daemon 未捕获异常记日志后退出（P3-5），由计划任务重启策略（1 分钟）与 watchdog（≤5 分钟）双路拉起；不会“活着但不干活” |
 | 回滚 | v2 不修改 A 机 v1 解析器；B 机保留旧文件备份即可整体回退；v2 只增字段，v1 看板不受影响 |
 | 老数据兼容 | 旧 `channel.json` 原样可读；新 `config.json` 优先；history 从空开始自然累积 |
+| 本地通道 | `localPush` 单次超时 8s、最多重试 1 次（最坏约 16.3s）；A 接收端不可用/令牌缺失时只影响该路，GitHub 仍成功并保持整体 `ok`；可用 `enabled=false` 或 `WAKER_LOCAL_PUSH=off` 一键回退 |
 | 计划任务 | `register-task.ps1` 属高危系统修改，必须用户当面确认后执行；重复注册为覆盖式（-Force），不会叠加任务 |
 
 ## 7. 给 B 机 DSH 的 push 建议

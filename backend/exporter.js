@@ -103,9 +103,11 @@ async function main() {
   }
 
   let push = 'skip(--no-push)';
+  let pushDetail = null;
   if (!noPush) {
     push = await channels.push(text, conf);
-    logLine('推送结果 pid=' + process.pid + ' ' + push);
+    pushDetail = typeof channels.getLastDetail === 'function' ? channels.getLastDetail() : null;
+    logLine('推送结果 pid=' + process.pid + ' ' + push + (pushDetail ? ' [' + pushDetail + ']' : ''));
   }
 
   const pushOk = push === 'ok' || push.indexOf('skip') === 0;
@@ -128,7 +130,7 @@ async function main() {
   logLine('导出完成 ' + nowIso + ' 用时 ' + dur + 'ms pid=' + process.pid
     + ' push=' + push
     + (roundError ? ' 采集错误=' + roundError.slice(0, 80) : ''));
-  console.log('已写 ' + OUT + '（' + dur + 'ms）| 推送：' + push);
+  console.log('已写 ' + OUT + '（' + dur + 'ms）| 推送：' + push + (pushDetail ? ' [' + pushDetail + ']' : ''));
   for (const w of payload.wakers) {
     if (!w || !w.latest) continue;
     console.log('  ' + String(w.role).padEnd(9) + w.latest.state + '  ' + (w.latest.session_title || ''));
