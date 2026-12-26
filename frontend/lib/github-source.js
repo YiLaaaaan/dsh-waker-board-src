@@ -8,11 +8,20 @@ import { fetchLocalStatus } from './local-source.js';
 
 export const CHANNELS = ['github', 'gitee', 'local-file'];
 
+// 本地接收配置是否可用（未启用视为可用；启用则四项必填且端口合法）。
+export function isLocalReceiveReady(cfg) {
+  const lr = cfg && cfg.localReceive;
+  if (!lr || lr.enabled !== true) return true;
+  return Boolean(lr.host && Number.isInteger(lr.port) && lr.port > 0 && lr.port <= 65535 && lr.tokenFile && lr.cachePath);
+}
+
 // 首绑向导与宿主判定配置是否可用于取数。
 export function isConfigComplete(cfg) {
   if (!cfg || !CHANNELS.includes(cfg.channel)) return false;
-  if (cfg.channel === 'local-file') return typeof cfg.filePath === 'string' && cfg.filePath.length > 0;
-  return Boolean(cfg.owner && cfg.repo && cfg.path && cfg.tokenFile);
+  const base = cfg.channel === 'local-file'
+    ? (typeof cfg.filePath === 'string' && cfg.filePath.length > 0)
+    : Boolean(cfg.owner && cfg.repo && cfg.path && cfg.tokenFile);
+  return base && isLocalReceiveReady(cfg);
 }
 
 // GitHub 适配器：Contents API + json（可得 sha 判断更新）。不用 raw.githubusercontent（实测易 ECONNRESET）。

@@ -147,3 +147,11 @@ DSH 双面包插件：B 机 Waker 派单看板。宿主半边按通道定时轮�
 - 后端：lib/store.js 的 decorateAccount 保留 total/used/remaining/unit/percentage/updated_at；normalizeHistoryItem/mergeHistory/decorateHistory 透传 credits。
 - 已知边界：B 的 status.json 内 history（≤50 条）含 credits，当前 30 天全部可显示；超过 50 条后更早的月分片若未写 credits，会显示 -，需 B 侧 history-store 补字段。
 - 回滚：lib-before-b2-20261218/ 保存改前 store.js、client.js、package.json、README.md；后端字段改动需重启 DSH 生效。
+
+## v0.4.2 · 本地接收（Tailscale，组合方案 C；2026-12-26）
+
+- A 端新增「本地接收（Tailscale，实验）」：插件内 HTTP 接收器（Node http，1a），只绑定配置的 Tailscale IP（当前 100.70.230.115:19920），仅 POST /status，Bearer Token 鉴权，body ≤256KB，校验 JSON/schemaVersion=2 + store.validate，原子写 received-status.json。
+- 轮询顺序：localReceive.enabled 且缓存未过期（staleMs=120000）→ 用本地缓存（sha=local-mtime）；否则回退 GitHub 通道。channel 仍为 github（历史分片仍从 GitHub 取）。
+- 配置项（~/.dsh/waker-board/config.json）：localReceive { enabled, host, port, path, tokenFile, cachePath, staleMs }；设置弹窗新增对应区域与启用开关；verify 检查接收器已启动 + GitHub 可读。
+- 新增 lib/local-receive.js；改动 lib/index.js / lib/github-source.js / lib/client.js；回滚：lib-before-channel-20261226/ + 关闭 localReceive。
+- Token 文件：~/.dsh/waker-board/local-push-token.txt（64 位 hex，只存路径，不进日志/仓库）；B 端配置同值文件。

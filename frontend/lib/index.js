@@ -2,7 +2,8 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join as joinPath } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { CHANNELS, isConfigComplete, pickSource, fetchMonthSlices } from './github-source.js';
+import { CHANNELS, isConfigComplete, isLocalReceiveReady, pickSource, fetchMonthSlices } from './github-source.js';
+import { startLocalReceiver, readLocalReceiveCache } from './local-receive.js';
 import { validate, decorate, decorateHistory, decorateAccount, joinDispatch, mergeHistory, summarizeHistory, monthKeysForRange, rangeDays } from './store.js';
 
 /**
@@ -29,6 +30,21 @@ function strOr(v, fallback) {
   return typeof v === 'string' && v.length > 0 ? v : fallback;
 }
 
+function normalizeLocalReceive(L) {
+  const x = (L && typeof L === 'object' && !Array.isArray(L)) ? L : {};
+  const portNum = Number(x.port);
+  const stale = Number(x.staleMs);
+  return {
+    enabled: x.enabled === true,
+    host: typeof x.host === 'string' ? x.host.trim() : '',
+    port: Number.isFinite(portNum) && portNum > 0 && portNum <= 65535 ? Math.floor(portNum) : 19920,
+    path: typeof x.path === 'string' && x.path.trim() ? (x.path.trim().startsWith('/') ? x.path.trim() : '/' + x.path.trim()) : '/status',
+    tokenFile: typeof x.tokenFile === 'string' ? x.tokenFile.trim() : '',
+    cachePath: typeof x.cachePath === 'string' ? x.cachePath.trim() : '',
+    staleMs: Number.isFinite(stale) && stale > 0 ? Math.max(10000, Math.floor(stale)) : 120000,
+  };
+}
+
 function normalizeConfig(c) {
   return {
     channel: CHANNELS.includes(c.channel) ? c.channel : 'github', // v1 旧 config 无 channel → github
@@ -43,6 +59,7 @@ function normalizeConfig(c) {
     log: strOr(c.log, null),
     token: strOr(c.token, null), // 写接口口令（非凭据；只用于本机 API 防伪）
     pollMs: Math.max(10000, Number(c.pollMs) || 30000),
+    localReceive: normalizeLocalReceive(c.localReceive),
   };
 }
 
@@ -90,6 +107,7 @@ function publicConfig(cfg) {
     log: cfg.log,
     token: cfg.token,
     pollMs: cfg.pollMs,
+    localReceive: cfg.localReceive,
   };
 }
 
@@ -100,15 +118,51 @@ function snapshotOf(state) {
     config_error: state.config_error,
     fetched_at: state.fetched_at,
     snapshot: state.snapshot,
+    source: state.source || null,
+    receiver_error: state.receiver_error || null,
   };
 }
 
 export function apply(ctx) {
   ctx.effect(() => {
-    const state = { ok: false, error: null, config_error: null, fetched_at: null, sha: null, snapshot: null };
+    const state = { ok: false, error: null, config_error: null, fetched_at: null, sha: null, snapshot: null, source: null, receiver_error: null };
     let cfg = null;
     let inflight = null;
     let lastPollAt = 0;
+    let receiver = null;
+    let receiverKey = '';
+    let receiverStarting = false;
+
+    async function closeReceiver() {
+      if (!receiver) return;
+      const r = receiver;
+      receiver = null;
+      receiverKey = '';
+      try { await r.close(); } catch (e) { /* ignore */ }
+    }
+
+    function localReceiveKey(lr) {
+      return lr && lr.enabled ? [lr.host, lr.port, lr.path, lr.tokenFile, lr.cachePath].join('|') : '';
+    }
+
+    async function ensureReceiver() {
+      const lr = cfg && cfg.localReceive ? cfg.localReceive : null;
+      if (!lr || !lr.enabled) { await closeReceiver(); state.receiver_error = null; return; }
+      if (!isLocalReceiveReady(cfg)) { await closeReceiver(); state.receiver_error = 'localReceive 配置不完整'; return; }
+      const key = localReceiveKey(lr);
+      if (receiver && receiverKey === key) return;
+      if (receiverStarting) return;
+      receiverStarting = true;
+      try {
+        await closeReceiver();
+        receiver = await startLocalReceiver({ host: lr.host, port: lr.port, path: lr.path, tokenFile: lr.tokenFile, cachePath: lr.cachePath });
+        receiverKey = key;
+        state.receiver_error = null;
+      } catch (e) {
+        receiver = null; receiverKey = '';
+        state.receiver_error = String((e && e.message) || e);
+      } finally { receiverStarting = false; }
+    }
 
     function reloadConfig() {
       try {
@@ -129,8 +183,14 @@ export function apply(ctx) {
         state.fetched_at = new Date().toISOString();
         return;
       }
+      await ensureReceiver();
       try {
-        const got = await pickSource(cfg).fetchStatus(cfg);
+        let got = null;
+        if (cfg.localReceive && cfg.localReceive.enabled) {
+          const cached = readLocalReceiveCache(cfg.localReceive.cachePath, cfg.localReceive.staleMs);
+          if (cached) { got = cached; state.source = 'local'; }
+        }
+        if (!got) { got = await pickSource(cfg).fetchStatus(cfg); state.source = 'github'; }
         const errors = validate(got.status);
         const dec = decorate(got.status);
         let logText = '';
@@ -335,6 +395,16 @@ export function apply(ctx) {
             }
             // 字段白名单 + 形状规整；只落路径字符串，不落任何凭据内容。
             // token 原样保留（写接口口令，不随表单覆盖）。
+            const lrRaw = body.localReceive && typeof body.localReceive === 'object' && !Array.isArray(body.localReceive) ? body.localReceive : {};
+            const lr = normalizeLocalReceive(lrRaw);
+            if (lr.enabled) {
+              if (!lr.host || !lr.tokenFile || !lr.cachePath) {
+                return writeJson(res, 400, { ok: false, error: 'localReceive 启用时 host/tokenFile/cachePath 必填' });
+              }
+              if (!(Number.isInteger(lr.port) && lr.port >= 1 && lr.port <= 65535)) {
+                return writeJson(res, 400, { ok: false, error: 'localReceive.port 非法' });
+              }
+            }
             const next = {
               channel: body.channel,
               owner: typeof body.owner === 'string' ? body.owner.trim() : '',
@@ -348,6 +418,7 @@ export function apply(ctx) {
               log: typeof body.log === 'string' && body.log.trim() ? body.log.trim() : null,
               token: expected,
               pollMs: Number(body.pollMs) > 0 ? Math.max(10000, Number(body.pollMs)) : 30000,
+              localReceive: lr,
             };
             try {
               mkdirSync(dirname(CONFIG_PATH), { recursive: true });
@@ -372,12 +443,18 @@ export function apply(ctx) {
           if (!cfg || !isConfigComplete(cfg)) {
             return writeJson(res, 200, { ok: false, errors: ['配置不完整：先完成向导第 ①-③ 步'] });
           }
-          pickSource(cfg).fetchStatus(cfg)
-            .then((got) => {
-              const errors = validate(got.status);
-              writeJson(res, 200, { ok: errors.length === 0, errors: errors, sha: got.sha || null, fetched_at: new Date().toISOString() });
-            })
-            .catch((e) => writeJson(res, 200, { ok: false, errors: [String((e && e.message) || e)] }));
+          (async () => {
+            const errors = [];
+            if (cfg.localReceive && cfg.localReceive.enabled) {
+              await ensureReceiver();
+              if (!receiver) errors.push('本地接收器未启动: ' + (state.receiver_error || '未知'));
+            }
+            let got = null;
+            try { got = await pickSource(cfg).fetchStatus(cfg); }
+            catch (e) { errors.push(String((e && e.message) || e)); }
+            if (got) { for (const x of validate(got.status)) errors.push(x); }
+            writeJson(res, 200, { ok: errors.length === 0, errors: errors, sha: got ? (got.sha || null) : null, fetched_at: new Date().toISOString(), local_receiver: receiver ? receiver.stats() : null });
+          })().catch((e) => writeJson(res, 500, { ok: false, errors: [String((e && e.message) || e)] }));
         },
       },
     ];
@@ -385,6 +462,7 @@ export function apply(ctx) {
 
     return () => {
       clearInterval(timer);
+      try { closeReceiver(); } catch (e) { /* ignore */ }
       for (const dispose of disposers) {
         try { dispose(); } catch (err) { /* 忽略清理失败 */ }
       }

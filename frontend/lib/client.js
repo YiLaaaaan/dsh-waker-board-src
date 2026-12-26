@@ -70,7 +70,7 @@ var CHANNEL_OPTIONS = [
   { id: 'local-file', label: '本地文件', desc: '直接读本机 status.json 绝对路径，无需凭据' }
 ];
 
-var FIELD_ORDER = ['owner', 'repo', 'path', 'ref', 'tokenFile', 'filePath'];
+var FIELD_ORDER = ['owner', 'repo', 'path', 'ref', 'tokenFile', 'filePath', 'receiveHost', 'receivePort', 'receiveTokenFile', 'receiveCachePath'];
 
 function channelLabel(id) {
   for (var i = 0; i < CHANNEL_OPTIONS.length; i++) {
@@ -950,6 +950,13 @@ function settingsInitial(cfg) {
     tokenFile: src.tokenFile || '',
     filePath: src.filePath || '',
     outputDir: src.outputDir || '',
+    receiveEnabled: Boolean(src.localReceive && src.localReceive.enabled === true),
+    receiveHost: (src.localReceive && src.localReceive.host) || '',
+    receivePort: (src.localReceive && src.localReceive.port != null) ? String(src.localReceive.port) : '19920',
+    receivePath: (src.localReceive && src.localReceive.path) || '/status',
+    receiveTokenFile: (src.localReceive && src.localReceive.tokenFile) || '',
+    receiveCachePath: (src.localReceive && src.localReceive.cachePath) || '',
+    receiveStaleMs: (src.localReceive && src.localReceive.staleMs != null) ? String(src.localReceive.staleMs) : '120000',
     pollMs: 30000
   };
 }
@@ -959,7 +966,10 @@ function settingsSnapshot(f) {
     f.form, f.channel,
     String(f.owner || '').trim(), String(f.repo || '').trim(), String(f.path || '').trim(),
     String(f.ref || '').trim(), String(f.tokenFile || '').trim(), String(f.filePath || '').trim(),
-    String(f.outputDir || '').trim()
+    String(f.outputDir || '').trim(),
+    Boolean(f.receiveEnabled), String(f.receiveHost || '').trim(), String(f.receivePort || '').trim(),
+    String(f.receivePath || '').trim(), String(f.receiveTokenFile || '').trim(), String(f.receiveCachePath || '').trim(),
+    String(f.receiveStaleMs || '').trim()
   ]);
 }
 
@@ -1037,6 +1047,10 @@ function SettingsModal(props) {
   }
 
   function requiredFor(key) {
+    if (String(key).indexOf('receive') === 0) {
+      if (key === 'receivePort') return false;
+      return Boolean(form.receiveEnabled);
+    }
     if (form.channel === 'local-file') return key === 'filePath';
     return key === 'owner' || key === 'repo' || key === 'path' || key === 'ref' || key === 'tokenFile';
   }
@@ -1069,6 +1083,15 @@ function SettingsModal(props) {
       ['owner', 'repo', 'path', 'ref', 'tokenFile'].forEach(function (k) {
         if (!String(f[k] || '').trim()) errs[k] = '必填';
       });
+    }
+    if (f.receiveEnabled) {
+      ['receiveHost', 'receiveTokenFile', 'receiveCachePath'].forEach(function (k) {
+        if (!String(f[k] || '').trim()) errs[k] = '必填';
+      });
+      var pn = Number(String(f.receivePort || '').trim());
+      if (!(Number.isInteger(pn) && pn >= 1 && pn <= 65535)) errs.receivePort = '端口需为 1–65535 的整数';
+      var sn = Number(String(f.receiveStaleMs || '').trim());
+      if (!(Number.isFinite(sn) && sn >= 10000)) errs.receiveStaleMs = '缓存过期需 ≥10000 毫秒';
     }
     return errs;
   }
@@ -1166,7 +1189,16 @@ function SettingsModal(props) {
       tokenFile: String(form.tokenFile || '').trim(),
       filePath: String(form.filePath || '').trim(),
       outputDir: String(form.outputDir || '').trim(),
-      pollMs: 30000
+      pollMs: 30000,
+      localReceive: {
+        enabled: Boolean(form.receiveEnabled),
+        host: String(form.receiveHost || '').trim(),
+        port: Number(String(form.receivePort || '').trim()) || 19920,
+        path: String(form.receivePath || '/status').trim() || '/status',
+        tokenFile: String(form.receiveTokenFile || '').trim(),
+        cachePath: String(form.receiveCachePath || '').trim(),
+        staleMs: Number(String(form.receiveStaleMs || '').trim()) || 120000
+      }
     };
     var headers = { 'content-type': 'application/json' };
     if (token) headers['x-waker-board-token'] = token;
@@ -1341,6 +1373,31 @@ function SettingsModal(props) {
       : null
   );
 
+  var receiveFields = form.receiveEnabled
+    ? h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 10 } },
+        h('div', { key: 'f-rhost' }, renderField('receiveHost', '监听地址（Tailscale IP）', true, '100.x.y.z', '只绑定这个 IP；当前 A 机 100.70.230.115')),
+        h('div', { key: 'f-rport' }, renderField('receivePort', '端口（port）', false, '19920', '固定建议 19920；防火墙只放 B 的 Tailscale IP')),
+        h('div', { key: 'f-rtok' }, renderField('receiveTokenFile', 'Token 文件路径', true, '<本机目录>/local-push-token.txt', '只读路径；64 位 hex；不进日志/仓库')),
+        h('div', { key: 'f-rcache' }, renderField('receiveCachePath', '缓存文件（cachePath）', true, '<本机目录>/received-status.json', 'B 推送后原子写入；A 主轮询读取')),
+        h('div', { key: 'f-rstale' }, renderField('receiveStaleMs', '缓存过期（staleMs）', false, '120000', '超过则回退 GitHub；默认 120000'))
+      )
+    : null;
+  var receiveSection = h('div', { style: { border: '1px solid ' + MODAL_BORDER, borderRadius: 9, padding: '8px 10px', background: 'rgba(15,21,36,0.5)', display: 'flex', flexDirection: 'column', gap: 8 } },
+    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+      h('div', { style: { minWidth: 0 } },
+        h('div', { style: { fontSize: 13, fontWeight: 600, color: MODAL_TEXT } }, '本地接收（Tailscale，实验）'),
+        h('div', { style: { fontSize: 11.5, color: MODAL_MUTED, lineHeight: 1.5, marginTop: 2 } }, '启用后 A 机只监听上面的 Tailscale IP 与应用 /status，接收 B 机推送；本地缓存为主，过期/失败自动回退 GitHub。端口/路径固定 19920、/status。')
+      ),
+      h('button', {
+        type: 'button',
+        disabled: busy || done,
+        'aria-pressed': form.receiveEnabled ? 'true' : 'false',
+        onClick: function () { setField('receiveEnabled', !form.receiveEnabled); },
+        style: Object.assign({}, BTN_SECONDARY, { flex: '0 0 auto', color: form.receiveEnabled ? '#86efac' : MODAL_TEXT, borderColor: form.receiveEnabled ? 'rgba(34,197,94,0.6)' : MODAL_BORDER, fontSize: 12.5, padding: '4px 10px', fontFamily: 'inherit' })
+      }, form.receiveEnabled ? '已启用 · 点击关闭' : '未启用 · 点击启用')
+    ),
+    receiveFields
+  );
   var verifyFailBox = verifyErrors ? h('div', { role: 'alert', style: { background: 'rgba(239,68,68,0.12)', border: '1px solid rgba(239,68,68,0.45)', borderRadius: 9, padding: '9px 11px', display: 'flex', flexDirection: 'column', gap: 6 } },
     h('div', { style: { fontSize: 13, fontWeight: 600, color: '#fca5a5' } }, '配置已保存，但校验未通过：'),
     h('ul', { style: { margin: 0, paddingLeft: 18, fontSize: 12.5, color: '#fecaca', lineHeight: 1.6, wordBreak: 'break-word', overflowWrap: 'anywhere' } },
@@ -1444,6 +1501,7 @@ function SettingsModal(props) {
         : null
     ),
     fieldsGrid,
+    receiveSection,
     h('details', { style: { border: '1px solid ' + MODAL_BORDER, borderRadius: 9, padding: '8px 10px', background: 'rgba(15,21,36,0.5)' } },
       h('summary', { style: { cursor: 'pointer', fontSize: 13, fontWeight: 600, color: MODAL_TEXT } }, '写配置口令（X-Waker-Board-Token）'),
       h('div', { style: { marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 } },
